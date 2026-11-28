@@ -1,8 +1,64 @@
-(() => {
+// Pure helpers (no DOM) — exported so they can be unit-tested in Node.
+
+export const idPhotoSizes = [
+  { name: '1 × 1 inch', slug: '1x1', width: 1, height: 1 },
+  { name: '2 × 2 inches', slug: '2x2', width: 2, height: 2 },
+  { name: '3 × 3 inches', slug: '3x3', width: 3, height: 3 },
+  { name: 'Passport (3.5 × 4.5 cm)', slug: 'passport', width: 3.5 / 2.54, height: 4.5 / 2.54 },
+];
+
+export function stem(file) {
+  return file.name.replace(/\.[^.]+$/, '') || 'inkweld';
+}
+
+// Returns the crop rectangle (in source pixels) and output pixel size for a
+// target physical photo size. Handles both square and rectangular (passport)
+// sizes. `x`/`y` are 0-100 position percentages; `zoom` > 1 magnifies.
+export function computeCrop({
+  sourceWidth, sourceHeight, width, height, dpi = 300, zoom = 1, x = 50, y = 50,
+}) {
+  const ratio = width / height;
+  const scale = 1 / zoom;
+  // Largest box with the target aspect ratio that still fits the source.
+  const boxH = Math.min(sourceHeight, sourceWidth / ratio) * scale;
+  const boxW = boxH * ratio;
+  return {
+    left: (sourceWidth - boxW) * x / 100,
+    top: (sourceHeight - boxH) * y / 100,
+    boxW,
+    boxH,
+    outW: Math.round(width * dpi),
+    outH: Math.round(height * dpi),
+  };
+}
+
+// Rewrite or insert a JFIF APP0 segment marking the image as 300 dots per inch.
+// APP0 layout after SOI + marker + length: "JFIF\0" (idx 6-10), version (11-12),
+// units (13), Xdensity (14-15), Ydensity (16-17).
+// units = 2 means "dots per inch"; 300 = 0x012C = [1, 44].
+export function applyJfifDpi(bytes) {
+  const isJfif = bytes[2] === 0xff && bytes[3] === 0xe0 && bytes[6] === 74 &&
+    bytes[7] === 70 && bytes[8] === 73 && bytes[9] === 70 && bytes[10] === 0;
+  if (isJfif) {
+    const out = bytes.slice();
+    out.set([2, 1, 44, 1, 44], 13);
+    return out;
+  }
+  const jfif = new Uint8Array([255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 2, 1, 44, 1, 44, 0, 0]);
+  const out = new Uint8Array(bytes.length + jfif.length);
+  out.set(bytes.subarray(0, 2), 0);
+  out.set(jfif, 2);
+  out.set(bytes.subarray(2), 2 + jfif.length);
+  return out;
+}
+
+if (typeof document !== 'undefined') {
   const byId = id => document.getElementById(id);
   const cdn = 'https://cdn.jsdelivr.net/npm/';
   const pdfBase = cdn + 'pdfjs-dist@5.4.624/';
-  const photoBase = cdn + '@mediapipe/selfie_segmentation@0.1.1675465747/';
+  const tasksVisionBase = cdn + '@mediapipe/tasks-vision@1.2.3/';
+  const selfieModel =
+    'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
   const maxFileBytes = 25 * 1024 * 1024;
 
   function status(element, message, error = false) {
@@ -61,7 +117,6 @@
     });
   }
 
-  const stem = file => file.name.replace(/\.[^.]+$/, '') || 'inkweld';
   const wordDownload = byId('pdf-download');
   let wordUrl;
 
@@ -126,23 +181,52 @@
       : 'Your Word document is ready.');
   }
 
-  let scriptPromise;
+  // Loads the current MediaPipe Tasks selfie-segmentation model (ImageSegmenter
+  // + the selfie_segmenter model), falling back to the CPU delegate when WebGL
+  // is unavailable. Cached between calls.
+  let segmenterPromise;
   function loadSegmentation() {
-    scriptPromise ??= new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = photoBase + 'selfie_segmentation.js';
-      script.crossOrigin = 'anonymous';
-      script.onload = resolve;
-      script.onerror = () => {
-        script.remove();
-        reject(new Error('Could not load the photo tool. Check your internet connection and try again.'));
+    segmenterPromise ??= (async () => {
+      const vision = await import(tasksVisionBase + '+esm');
+      const fileset = await vision.FilesetResolver.forVisionTasks(tasksVisionBase + 'wasm');
+      const options = {
+        baseOptions: { modelAssetPath: selfieModel, delegate: 'GPU' },
+        runningMode: 'IMAGE',
+        outputConfidenceMasks: true,
       };
-      document.head.append(script);
-    }).catch(error => {
-      scriptPromise = undefined;
-      throw error;
+      try {
+        return await vision.ImageSegmenter.createFromOptions(fileset, options);
+      } catch (error) {
+        if (options.baseOptions.delegate === 'CPU') throw error;
+        options.baseOptions.delegate = 'CPU';
+        return await vision.ImageSegmenter.createFromOptions(fileset, options);
+      }
+    })().catch(error => {
+      segmenterPromise = undefined;
+      throw new Error('Could not load the photo tool. Check your internet connection and try again.');
     });
-    return scriptPromise;
+    return segmenterPromise;
+  }
+
+  // Composites the segmentation mask (0..1 foreground probability per pixel)
+  // over a white background.
+  function compositeOverWhite(source, target, mask) {
+    const sourceContext = source.getContext('2d');
+    const sourceData = sourceContext.getImageData(0, 0, source.width, source.height);
+    const alphaCanvas = document.createElement('canvas');
+    alphaCanvas.width = source.width;
+    alphaCanvas.height = source.height;
+    const alphaContext = alphaCanvas.getContext('2d');
+    const alphaImage = alphaContext.createImageData(source.width, source.height);
+    alphaImage.data.set(sourceData.data);
+    for (let i = 3, p = 0; i < alphaImage.data.length; i += 4, p++) {
+      alphaImage.data[i] = Math.round(mask[p] * 255);
+    }
+    alphaContext.putImageData(alphaImage, 0, 0);
+    const context = target.getContext('2d');
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, target.width, target.height);
+    context.drawImage(alphaCanvas, 0, 0);
   }
 
   const editor = byId('photo-editor');
@@ -154,19 +238,28 @@
   const savePhoto = byId('photo-download');
   let portrait;
   let photoName;
+  const selectedSize = () => idPhotoSizes[Number(size.value)] || idPhotoSizes[1];
 
   function drawCrop() {
     if (!portrait) return;
-    const pixels = Number(size.value) * 300;
-    preview.width = preview.height = pixels;
-    const edge = Math.min(portrait.width, portrait.height) / Number(zoom.value);
-    const left = (portrait.width - edge) * Number(horizontal.value) / 100;
-    const top = (portrait.height - edge) * Number(vertical.value) / 100;
+    const photoSize = selectedSize();
+    const { left, top, boxW, boxH, outW, outH } = computeCrop({
+      sourceWidth: portrait.width,
+      sourceHeight: portrait.height,
+      width: photoSize.width,
+      height: photoSize.height,
+      dpi: 300,
+      zoom: Number(zoom.value),
+      x: Number(horizontal.value),
+      y: Number(vertical.value),
+    });
+    preview.width = outW;
+    preview.height = outH;
     const context = preview.getContext('2d');
     context.imageSmoothingQuality = 'high';
-    context.drawImage(portrait, left, top, edge, edge, 0, 0, pixels, pixels);
+    context.drawImage(portrait, left, top, boxW, boxH, 0, 0, outW, outH);
     preview.setAttribute('aria-label',
-      `Preview of your ${size.options[size.selectedIndex].text} ID photo on a white background`);
+      `Preview of your ${photoSize.name} ID photo on a white background`);
   }
 
   async function preparePhoto(file, feedback) {
@@ -188,27 +281,16 @@
     } finally {
       image.close();
     }
-    await loadSegmentation();
+    const segmenter = await loadSegmentation();
     status(feedback, 'Replacing the background with white…');
-    const segmenter = new window.SelfieSegmentation({ locateFile: file => photoBase + file });
     const result = document.createElement('canvas');
     result.width = source.width;
     result.height = source.height;
-    let composited = false;
-    segmenter.setOptions({ modelSelection: 0 });
-    segmenter.onResults(({ segmentationMask }) => {
-      const context = result.getContext('2d');
-      context.drawImage(segmentationMask, 0, 0, result.width, result.height);
-      context.globalCompositeOperation = 'source-in';
-      context.drawImage(source, 0, 0);
-      context.globalCompositeOperation = 'destination-over';
-      context.fillStyle = '#fff';
-      context.fillRect(0, 0, result.width, result.height);
-      composited = true;
-    });
     try {
-      await segmenter.send({ image: source });
-      if (!composited) throw new Error('Missing segmentation result');
+      const segmentation = await segmenter.segment(source);
+      const mask = segmentation.confidenceMasks?.[0]?.getAsFloat32Array?.();
+      if (!mask) throw new Error('Missing segmentation result');
+      compositeOverWhite(source, result, mask);
     } catch {
       throw new Error('Could not replace the background. Try another photo or use a browser with WebGL enabled.');
     } finally {
@@ -225,24 +307,19 @@
 
   async function jpegAt300Dpi(blob) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    // Update the standard JFIF density fields when present.
-    // APP0 layout after SOI + marker + length: "JFIF\0" (idx 6-10),
-    // version (11-12), units (13), Xdensity (14-15), Ydensity (16-17).
-    // units = 2 means "dots per inch"; 300 = 0x012C = [1, 44].
-    if (bytes[2] === 0xff && bytes[3] === 0xe0 && bytes[6] === 74 &&
-        bytes[7] === 70 && bytes[8] === 73 && bytes[9] === 70 && bytes[10] === 0) {
-      bytes.set([2, 1, 44, 1, 44], 13);
-      return new Blob([bytes], { type: 'image/jpeg' });
-    }
-    const jfif = new Uint8Array([255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 2, 1, 44, 1, 44, 0, 0]);
-    return new Blob([bytes.subarray(0, 2), jfif, bytes.subarray(2)], { type: 'image/jpeg' });
+    return new Blob([applyJfifDpi(bytes)], { type: 'image/jpeg' });
   }
+
+  // Populate the size dropdown from a single source of truth.
+  size.innerHTML = idPhotoSizes.map((photoSize, index) =>
+    `<option value="${index}">${photoSize.name}</option>`).join('');
+  size.value = '1'; // default to 2 × 2
 
   for (const control of [size, zoom, horizontal, vertical]) {
     control.addEventListener('input', drawCrop);
   }
   savePhoto.addEventListener('click', async () => {
-    const filename = `${photoName}-${size.value}x${size.value}.jpg`;
+    const filename = `${photoName}-${selectedSize().slug}.jpg`;
     savePhoto.disabled = true;
     try {
       const blob = await new Promise(resolve => preview.toBlob(resolve, 'image/jpeg', .95));
@@ -262,4 +339,4 @@
 
   setupDropzone('pdf', convertPdf);
   setupDropzone('photo', preparePhoto);
-})();
+}

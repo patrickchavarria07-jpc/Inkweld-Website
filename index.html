@@ -4,10 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Browse printing, photocopy, rush ID, laminating and custom product prices at The Inkweld Studio in Talon Dos, Las Piñas City.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <title>The Inkweld Studio | Printing Services in Las Piñas</title>
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="The Inkweld Studio | Printing Services in Las Piñas">
+  <meta property="og:description" content="Browse printing, photocopy, rush ID, laminating and custom product prices at The Inkweld Studio in Talon Dos, Las Piñas City.">
+  <meta property="og:image" content="assets/print-samples.jpg">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="styles.css">
-  <script src="app.js" defer></script>
-  <script src="customer-tools.js" defer></script>
+  <script>
+    // Analytics hook: set INKWELD_MEASUREMENT_ID to a GA4 ID to enable tracking.
+    // Left empty, no third-party script is loaded and the site stays dependency-free.
+    window.INKWELD_MEASUREMENT_ID = '';
+    if (window.INKWELD_MEASUREMENT_ID) {
+      window.dataLayer = window.dataLayer || [];
+      function gtag() { dataLayer.push(arguments); }
+      gtag('js', new Date());
+      gtag('config', window.INKWELD_MEASUREMENT_ID, { send_page_view: true });
+      var analytics = document.createElement('script');
+      analytics.src = 'https://www.googletagmanager.com/gtag/js?id=' + window.INKWELD_MEASUREMENT_ID;
+      analytics.async = true;
+      document.head.appendChild(analytics);
+    }
+  </script>
+  <script type="module" src="app.js"></script>
+  <script type="module" src="customer-tools.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#top">Skip to content</a>
@@ -68,6 +89,23 @@
         </div>
         <div id="service-tabs" class="tabs" role="tablist" aria-label="Printing services"></div>
         <div id="service-panels"></div>
+        <div id="price-estimator" class="estimator">
+          <div class="estimator-head">
+            <h2 id="estimator-title">Estimate Your Total</h2>
+            <p>Pick a service and options for an instant estimate. We confirm the final price when we reply.</p>
+          </div>
+          <div class="estimator-grid">
+            <label>Service
+              <select id="est-service"></select>
+            </label>
+            <div id="est-options" class="est-options"></div>
+            <label>Copies / quantity
+              <input id="est-qty" type="number" min="1" step="1" value="1">
+            </label>
+            <label class="est-check" id="est-back-label"><input id="est-back" type="checkbox"> Back-to-back (+₱1 per copy)</label>
+            <p class="estimator-total">Estimated total: <strong id="est-total">—</strong></p>
+          </div>
+        </div>
         <a class="section-link" href="#send">Ready to print? Send your file</a>
         <noscript><p>Enable JavaScript to browse the price lists, or call <a href="tel:+639524779127">+63 952-477-9127</a> for pricing.</p></noscript>
       </div>
@@ -104,10 +142,7 @@
               <canvas id="photo-preview" role="img" aria-label="Preview of your cropped ID photo on a white background"></canvas>
               <div class="crop-controls">
                 <label>Print size
-                  <select id="photo-size">
-                    <option value="2">2 × 2 inches</option>
-                    <option value="3">3 × 3 inches</option>
-                  </select>
+                  <select id="photo-size"></select>
                 </label>
                 <label>Zoom <input id="photo-zoom" type="range" min="1" max="3" step=".01" value="1"></label>
                 <label>Horizontal crop <input id="photo-x" type="range" min="0" max="100" value="50"></label>
