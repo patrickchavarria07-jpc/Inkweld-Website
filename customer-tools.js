@@ -165,6 +165,8 @@
     const context = preview.getContext('2d');
     context.imageSmoothingQuality = 'high';
     context.drawImage(portrait, left, top, edge, edge, 0, 0, pixels, pixels);
+    preview.setAttribute('aria-label',
+      `Preview of your ${size.options[size.selectedIndex].text} ID photo on a white background`);
   }
 
   async function preparePhoto(file, feedback) {
@@ -224,12 +226,15 @@
   async function jpegAt300Dpi(blob) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     // Update the standard JFIF density fields when present.
+    // APP0 layout after SOI + marker + length: "JFIF\0" (idx 6-10),
+    // version (11-12), units (13), Xdensity (14-15), Ydensity (16-17).
+    // units = 2 means "dots per inch"; 300 = 0x012C = [1, 44].
     if (bytes[2] === 0xff && bytes[3] === 0xe0 && bytes[6] === 74 &&
         bytes[7] === 70 && bytes[8] === 73 && bytes[9] === 70 && bytes[10] === 0) {
-      bytes.set([1, 1, 44, 1, 44], 13);
+      bytes.set([2, 1, 44, 1, 44], 13);
       return new Blob([bytes], { type: 'image/jpeg' });
     }
-    const jfif = new Uint8Array([255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 1, 1, 44, 1, 44, 0, 0]);
+    const jfif = new Uint8Array([255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 2, 1, 44, 1, 44, 0, 0]);
     return new Blob([bytes.subarray(0, 2), jfif, bytes.subarray(2)], { type: 'image/jpeg' });
   }
 

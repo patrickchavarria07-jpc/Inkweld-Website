@@ -83,11 +83,24 @@ const services = [
 const tabList = document.querySelector('#service-tabs');
 const panelList = document.querySelector('#service-panels');
 
+// Escape data before it is injected into HTML, so pricing/labels stay safe
+// if they ever come from an external source instead of the local constants.
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[character]));
+}
+
 function renderTable({ columns, labels, prices, id }) {
-  const headings = columns.map(column => `<th scope="col">${column}</th>`).join('');
+  const headings = columns.map(column => `<th scope="col">${escapeHtml(column)}</th>`).join('');
   const rows = labels.map(([label, detail], index) => {
-    const cells = prices[index].map(price => `<td>₱${price}</td>`).join('');
-    return `<tr><th scope="row">${label} <span class="detail">${detail}</span></th>${cells}</tr>`;
+    const rowPrices = prices[index];
+    if (!Array.isArray(rowPrices)) {
+      // Degrade gracefully instead of breaking the whole price list at load.
+      console.warn(`[prices] "${id}": missing price row for "${label}".`);
+    }
+    const cells = (rowPrices ?? []).map(price => `<td>₱${escapeHtml(price)}</td>`).join('');
+    return `<tr><th scope="row">${escapeHtml(label)} <span class="detail">${escapeHtml(detail)}</span></th>${cells}</tr>`;
   }).join('');
 
   return `<div class="table-wrap">
@@ -100,7 +113,7 @@ function renderTable({ columns, labels, prices, id }) {
 
 function renderProducts(products) {
   return `<div class="custom">
-    <ul class="products">${products.map(product => `<li>${product}</li>`).join('')}</ul>
+    <ul class="products">${products.map(product => `<li>${escapeHtml(product)}</li>`).join('')}</ul>
     <p>Call <a href="tel:+639524779127">+63 952-477-9127</a> for a custom quote.</p>
   </div>`;
 }
