@@ -1,8 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import { readFileSync } from 'node:fs';
+import { createContext, Script } from 'node:vm';
+
+const pricingSource = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+const context = createContext({ console });
+const {
   services, escapeHtml, renderTable, renderProducts, priceFor, estimateTotal, formatPeso,
-} from '../app.js';
+} = new Script(`${pricingSource}
+  ({ services, escapeHtml, renderTable, renderProducts, priceFor, estimateTotal, formatPeso })
+`).runInContext(context);
+
+test('pricing loads as a classic deferred script when index.html is opened directly', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /<script defer src="app\.js"><\/script>/);
+});
 
 test('escapeHtml escapes HTML-significant characters', () => {
   assert.equal(escapeHtml('<a href="x">&\'</a>'), '&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;');
@@ -68,4 +80,46 @@ test('renderProducts escapes product names', () => {
 
 test('formatPeso adds a thousands separator', () => {
   assert.equal(formatPeso(1250), '₱1,250');
+});
+
+test('the estimator adds document prints and a 2×2 Rush ID package to one total', () => {
+  const elements = new Map();
+  function get(id) {
+    if (!elements.has(id)) elements.set(id, {
+      value: '0', events: {}, focus() {},
+      addEventListener(type, listener) { this.events[type] = listener; },
+      querySelectorAll: () => [], querySelector: () => null,
+    });
+    return elements.get(id);
+  }
+  const service = get('est-service');
+  service.value = 'document';
+  get('est-qty').value = '3';
+  new Script(pricingSource).runInContext(createContext({
+    console,
+    document: {
+      querySelector: get,
+      getElementById: id => id === 'est-type' && service.value === 'rush-id' ? null : get(id),
+    },
+  }));
+
+  get('est-size').value = '1';
+  get('est-back').checked = true;
+  get('est-add').events.click();
+  service.value = 'rush-id';
+  service.events.change();
+  get('est-size').value = '1';
+  get('est-qty').value = '1';
+  get('est-add').events.click();
+
+  const list = get('est-items');
+  assert.match(list.innerHTML, /Document Printing[\s\S]*A4 · Back-to-back · Qty 3/);
+  assert.match(list.innerHTML, /Rush ID[\s\S]*Package 2/);
+  assert.equal(get('est-total').textContent, '₱68');
+  const remove = { target: { closest: () => ({ dataset: { index: '0' } }) } };
+  list.events.click(remove);
+  assert.equal(get('est-total').textContent, '₱50');
+  list.events.click(remove);
+  assert.equal(get('est-total').textContent, '₱0');
+  assert.equal(get('est-empty').hidden, false);
 });

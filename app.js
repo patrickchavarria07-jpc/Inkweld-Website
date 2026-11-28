@@ -1,4 +1,4 @@
-export const documentTypes = [
+const documentTypes = [
   ['Black & White', 'Text Only'],
   ['Black & White', 'Image With Text'],
   ['Colored', 'Text Only'],
@@ -7,7 +7,7 @@ export const documentTypes = [
   ['Full Image', 'Colored'],
 ];
 
-export const photoSizes = [
+const photoSizes = [
   ['Wallet', '2" × 3"'],
   ['2R', '2.5" × 3.5"'],
   ['3R', '3.5" × 5"'],
@@ -18,7 +18,7 @@ export const photoSizes = [
   ['A4', '8.3" × 11.7"'],
 ];
 
-export const idPackages = [
+const idPackages = [
   ['Package 1', '8 pcs (1" × 1")'],
   ['Package 2', '4 pcs (2" × 2")'],
   ['Package 3', '4 pcs Passport Size'],
@@ -27,7 +27,7 @@ export const idPackages = [
   ['Package 6', '6 pcs Passport Size'],
 ];
 
-export const services = [
+const services = [
   {
     id: 'document',
     name: 'Document Printing',
@@ -82,13 +82,13 @@ export const services = [
 
 // Escape data before it is injected into HTML, so pricing/labels stay safe
 // if they ever come from an external source instead of the local constants.
-export function escapeHtml(value) {
+function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, character => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[character]));
 }
 
-export function renderTable({ columns, labels, prices, id }) {
+function renderTable({ columns, labels, prices, id }) {
   const headings = columns.map(column => `<th scope="col">${escapeHtml(column)}</th>`).join('');
   const rows = labels.map(([label, detail], index) => {
     const rowPrices = prices[index];
@@ -108,7 +108,7 @@ export function renderTable({ columns, labels, prices, id }) {
   </div>`;
 }
 
-export function renderProducts(products) {
+function renderProducts(products) {
   return `<div class="custom">
     <ul class="products">${products.map(product => `<li>${escapeHtml(product)}</li>`).join('')}</ul>
     <p>Call <a href="tel:+639524779127">+63 952-477-9127</a> for a custom quote.</p>
@@ -116,7 +116,7 @@ export function renderProducts(products) {
 }
 
 // Unit price for a service row/column. Returns 0 when data is missing.
-export function priceFor(service, rowIndex, columnIndex = 0) {
+function priceFor(service, rowIndex, columnIndex = 0) {
   const row = service && service.prices[rowIndex];
   return Array.isArray(row) ? (Number(row[columnIndex]) || 0) : 0;
 }
@@ -125,7 +125,7 @@ export function priceFor(service, rowIndex, columnIndex = 0) {
 // `rowIndex` is the print type / size / package row; `columnIndex` is the
 // paper-size column (0 for single-price services). `backToBack` adds ₱1 per
 // copy and only applies to document printing and photocopy.
-export function estimateTotal({ service, rowIndex = 0, columnIndex = 0, quantity = 1, backToBack = false }) {
+function estimateTotal({ service, rowIndex = 0, columnIndex = 0, quantity = 1, backToBack = false }) {
   if (!service || service.products) return null;
   const unit = priceFor(service, rowIndex, columnIndex);
   const qty = Math.max(1, Math.floor(Number(quantity) || 1));
@@ -136,7 +136,7 @@ export function estimateTotal({ service, rowIndex = 0, columnIndex = 0, quantity
   return total;
 }
 
-export function formatPeso(value) {
+function formatPeso(value) {
   return '₱' + Math.round(value).toLocaleString('en-US');
 }
 
@@ -199,8 +199,13 @@ if (typeof document !== 'undefined') {
     const qty = byId('est-qty');
     const backLabel = byId('est-back-label');
     const back = byId('est-back');
+    const subtotal = byId('est-subtotal');
+    const add = byId('est-add');
+    const itemList = byId('est-items');
+    const empty = byId('est-empty');
     const total = byId('est-total');
     if (!serviceSelect) return;
+    const items = [];
 
     const priced = services.filter(service => !service.products);
     serviceSelect.innerHTML = priced
@@ -245,25 +250,65 @@ if (typeof document !== 'undefined') {
       updateEstimate();
     }
 
-    function updateEstimate() {
+    function selectedItem() {
       const service = services.find(service => service.id === serviceSelect.value);
-      if (!service || service.products) {
-        total.textContent = 'Call for a quote';
-        return;
-      }
+      if (!service || !sizeSelect) return null;
       const rowIndex = typeSelect ? Number(typeSelect.value) : Number(sizeSelect.value);
       const columnIndex = typeSelect ? Number(sizeSelect.value) : 0;
       const quantity = Math.max(1, Math.floor(Number(qty.value) || 1));
-      const value = estimateTotal({ service, rowIndex, columnIndex, quantity, backToBack: back.checked });
-      total.textContent = value == null ? 'Call for a quote' : formatPeso(value);
+      const [label, detail] = service.labels[rowIndex];
+      const options = [detail ? `${label} (${detail})` : label];
+      if (typeSelect) options.push(service.columns[columnIndex + 1]);
+      if (back.checked) options.push('Back-to-back');
+      return {
+        name: service.name,
+        description: options.join(' · '),
+        quantity,
+        subtotal: estimateTotal({ service, rowIndex, columnIndex, quantity, backToBack: back.checked }),
+      };
+    }
+
+    function updateEstimate() {
+      const item = selectedItem();
+      subtotal.textContent = item ? formatPeso(item.subtotal) : '—';
+      add.disabled = !item;
+    }
+
+    function renderEstimate() {
+      empty.hidden = items.length > 0;
+      itemList.innerHTML = items.map((item, index) => `
+        <li>
+          <div><strong>${escapeHtml(item.name)}</strong>
+            <span>${escapeHtml(item.description)} · Qty ${item.quantity}</span>
+          </div>
+          <strong>${formatPeso(item.subtotal)}</strong>
+          <button type="button" class="estimate-remove" data-index="${index}"
+            aria-label="Remove ${escapeHtml(item.name)} (${escapeHtml(item.description)}), item ${index + 1}">Remove</button>
+        </li>
+      `).join('');
+      total.textContent = formatPeso(items.reduce((sum, item) => sum + item.subtotal, 0));
     }
 
     serviceSelect.addEventListener('change', rebuildOptions);
+    optionsBox.addEventListener('change', updateEstimate);
     [qty, back].forEach(control => control.addEventListener('input', updateEstimate));
+    add.addEventListener('click', () => {
+      const item = selectedItem();
+      if (!item) return;
+      items.push(item);
+      renderEstimate();
+    });
+    itemList.addEventListener('click', event => {
+      const button = event.target.closest('button[data-index]');
+      if (!button) return;
+      const index = Number(button.dataset.index);
+      items.splice(index, 1);
+      renderEstimate();
+      const next = itemList.querySelector(`[data-index="${Math.min(index, items.length - 1)}"]`);
+      (next || add).focus();
+    });
 
     rebuildOptions();
-    [typeSelect, sizeSelect].filter(Boolean).forEach(control =>
-      control.addEventListener('change', updateEstimate));
   }
 
   initPricingTabs();

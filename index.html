@@ -27,8 +27,9 @@
       document.head.appendChild(analytics);
     }
   </script>
-  <script type="module" src="app.js"></script>
-  <script type="module" src="customer-tools.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="pdf-word-layout.js"></script>
+  <script defer src="customer-tools.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#top">Skip to content</a>
@@ -92,7 +93,7 @@
         <div id="price-estimator" class="estimator">
           <div class="estimator-head">
             <h2 id="estimator-title">Estimate Your Total</h2>
-            <p>Pick a service and options for an instant estimate. We confirm the final price when we reply.</p>
+            <p>Choose a service, set the quantity, and add it to your estimate. Repeat for each item you need. We’ll confirm the final price when we reply.</p>
           </div>
           <div class="estimator-grid">
             <label>Service
@@ -103,7 +104,16 @@
               <input id="est-qty" type="number" min="1" step="1" value="1">
             </label>
             <label class="est-check" id="est-back-label"><input id="est-back" type="checkbox"> Back-to-back (+₱1 per copy)</label>
-            <p class="estimator-total">Estimated total: <strong id="est-total">—</strong></p>
+            <div class="estimator-add">
+              <p>Item subtotal <strong id="est-subtotal">—</strong></p>
+              <button class="button dark" id="est-add" type="button">Add to Estimate</button>
+            </div>
+          </div>
+          <div class="estimator-summary">
+            <h3>Your estimate</h3>
+            <p id="est-empty">Add a service to start your estimate.</p>
+            <ul id="est-items" class="estimate-items" aria-label="Added services"></ul>
+            <p class="estimator-total" role="status">Estimated total <strong id="est-total">₱0</strong></p>
           </div>
         </div>
         <a class="section-link" href="#send">Ready to print? Send your file</a>
@@ -119,7 +129,7 @@
         <div class="tool-grid">
           <article class="tool-card">
             <h3>PDF to Word</h3>
-            <p>Turn selectable PDF text into an editable Word document. Layout, images, and scanned text are not preserved, so use this for text-heavy documents you plan to edit.</p>
+            <p>Convert a PDF to Word with editable text and simple ruled tables. Photos, table screenshots, recognizable bar charts, and image-based scans are copied as pictures. Review the layout before printing.</p>
             <div class="dropzone" id="pdf-drop">
               <span aria-hidden="true">Drop a PDF here or</span>
               <button class="button light" id="pdf-choose" type="button">Choose PDF</button>

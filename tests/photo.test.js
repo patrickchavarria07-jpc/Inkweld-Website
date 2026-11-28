@@ -1,6 +1,44 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { stem, computeCrop, applyJfifDpi, idPhotoSizes } from '../customer-tools.js';
+import { readFileSync } from 'node:fs';
+import { createContext, Script } from 'node:vm';
+
+const toolsSource = readFileSync(new URL('../customer-tools.js', import.meta.url), 'utf8');
+const { stem, computeCrop, applyJfifDpi, idPhotoSizes } = new Script(`${toolsSource}
+  ({ stem, computeCrop, applyJfifDpi, idPhotoSizes })
+`).runInContext(createContext({ Uint8Array }));
+
+test('customer tools register their handlers when index.html is opened directly', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /<script defer src="customer-tools\.js"><\/script>/);
+
+  const elements = new Map();
+  const getElementById = id => {
+    if (!elements.has(id)) {
+      elements.set(id, {
+        listeners: {},
+        addEventListener(type, listener) { this.listeners[type] = listener; },
+        click() { this.clicked = true; },
+        removeAttribute() {},
+      });
+    }
+    return elements.get(id);
+  };
+  new Script(toolsSource).runInContext(createContext({
+    document: { getElementById },
+    window: { addEventListener() {} },
+  }));
+
+  getElementById('photo-choose').listeners.click();
+  assert.equal(getElementById('photo-file').clicked, true);
+
+  let prevented = false;
+  getElementById('photo-drop').listeners.drop({
+    preventDefault() { prevented = true; },
+    dataTransfer: { files: [] },
+  });
+  assert.equal(prevented, true);
+});
 
 test('stem strips the file extension and falls back for empty names', () => {
   assert.equal(stem({ name: 'photo.jpg' }), 'photo');
@@ -34,6 +72,20 @@ test('computeCrop zoom shrinks the crop box to magnify', () => {
   const base = computeCrop({ sourceWidth: 1800, sourceHeight: 1800, width: 2, height: 2, dpi: 300, zoom: 1 });
   const zoomed = computeCrop({ sourceWidth: 1800, sourceHeight: 1800, width: 2, height: 2, dpi: 300, zoom: 2 });
   assert.ok(zoomed.boxW < base.boxW);
+});
+
+test('vertical crop can move at default zoom when the crop spans the photo height', () => {
+  const options = { sourceWidth: 1800, sourceHeight: 1200, width: 2, height: 2 };
+  assert.equal(computeCrop({ ...options, y: 0 }).top, -180);
+  assert.equal(computeCrop(options).top, 0);
+  assert.equal(computeCrop({ ...options, y: 100 }).top, 180);
+});
+
+test('vertical crop uses the available image when there is room to move', () => {
+  const options = { sourceWidth: 1200, sourceHeight: 1800, width: 2, height: 2 };
+  assert.equal(computeCrop({ ...options, y: 0 }).top, 0);
+  assert.equal(computeCrop(options).top, 300);
+  assert.equal(computeCrop({ ...options, y: 100 }).top, 600);
 });
 
 test('applyJfifDpi updates an existing JFIF header to 300 dpi', () => {

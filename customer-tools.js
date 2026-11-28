@@ -1,20 +1,20 @@
-// Pure helpers (no DOM) — exported so they can be unit-tested in Node.
+// Pure helpers (no DOM), also used by the Node tests.
 
-export const idPhotoSizes = [
+const idPhotoSizes = [
   { name: '1 × 1 inch', slug: '1x1', width: 1, height: 1 },
   { name: '2 × 2 inches', slug: '2x2', width: 2, height: 2 },
   { name: '3 × 3 inches', slug: '3x3', width: 3, height: 3 },
   { name: 'Passport (3.5 × 4.5 cm)', slug: 'passport', width: 3.5 / 2.54, height: 4.5 / 2.54 },
 ];
 
-export function stem(file) {
+function stem(file) {
   return file.name.replace(/\.[^.]+$/, '') || 'inkweld';
 }
 
 // Returns the crop rectangle (in source pixels) and output pixel size for a
 // target physical photo size. Handles both square and rectangular (passport)
 // sizes. `x`/`y` are 0-100 position percentages; `zoom` > 1 magnifies.
-export function computeCrop({
+function computeCrop({
   sourceWidth, sourceHeight, width, height, dpi = 300, zoom = 1, x = 50, y = 50,
 }) {
   const ratio = width / height;
@@ -22,9 +22,12 @@ export function computeCrop({
   // Largest box with the target aspect ratio that still fits the source.
   const boxH = Math.min(sourceHeight, sourceWidth / ratio) * scale;
   const boxW = boxH * ratio;
+  const verticalSlack = sourceHeight - boxH;
+  // Keep vertical positioning available even when the crop spans the full height.
+  const verticalTravel = Math.max(verticalSlack, boxH * 0.3);
   return {
     left: (sourceWidth - boxW) * x / 100,
-    top: (sourceHeight - boxH) * y / 100,
+    top: verticalSlack / 2 + verticalTravel * (y / 100 - 0.5),
     boxW,
     boxH,
     outW: Math.round(width * dpi),
@@ -36,7 +39,7 @@ export function computeCrop({
 // APP0 layout after SOI + marker + length: "JFIF\0" (idx 6-10), version (11-12),
 // units (13), Xdensity (14-15), Ydensity (16-17).
 // units = 2 means "dots per inch"; 300 = 0x012C = [1, 44].
-export function applyJfifDpi(bytes) {
+function applyJfifDpi(bytes) {
   const isJfif = bytes[2] === 0xff && bytes[3] === 0xe0 && bytes[6] === 74 &&
     bytes[7] === 70 && bytes[8] === 73 && bytes[9] === 70 && bytes[10] === 0;
   if (isJfif) {
@@ -136,7 +139,7 @@ if (typeof document !== 'undefined') {
     } catch {
       throw new Error('Could not load the PDF converter. Check your internet connection and try again.');
     }
-    const [pdf, { Document, Paragraph, Packer }] = libraries;
+    const [pdf, docx] = libraries;
     pdf.GlobalWorkerOptions.workerSrc = pdfBase + 'build/pdf.worker.min.mjs';
     const loading = pdf.getDocument({
       data: await file.arrayBuffer(),
@@ -144,23 +147,22 @@ if (typeof document !== 'undefined') {
       cMapPacked: true,
       standardFontDataUrl: pdfBase + 'standard_fonts/',
       wasmUrl: pdfBase + 'wasm/',
+      fontExtraProperties: true,
     });
-    const paragraphs = [];
+    const sections = [];
     let skipped = 0;
     try {
       const document = await loading.promise;
       for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
-        status(feedback, `Reading page ${pageNumber} of ${document.numPages}…`);
+        status(feedback, `Rebuilding page ${pageNumber} of ${document.numPages}…`);
         const page = await document.getPage(pageNumber);
-        const { items } = await page.getTextContent();
-        const text = items.map(item => item.str === undefined ? '' : item.str + (item.hasEOL ? '\n' : ' ')).join('');
-        const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
-        if (!lines.length) skipped++;
-        const pageBreak = paragraphs.length > 0;
-        lines.forEach((line, index) => {
-          paragraphs.push(new Paragraph({ text: line, pageBreakBefore: index === 0 && pageBreak, spacing: { after: 0 } }));
-        });
-        page.cleanup();
+        try {
+          const { section, hasText, hasImages } = await pdfWordLayout.pageSection(page, pdf, docx);
+          sections.push(section);
+          if (!hasText && !hasImages) skipped++;
+        } finally {
+          page.cleanup();
+        }
       }
     } catch (error) {
       if (error.name === 'PasswordException') throw new Error('Choose an unlocked copy of this PDF.');
@@ -169,16 +171,16 @@ if (typeof document !== 'undefined') {
     } finally {
       await loading.destroy().catch(() => {});
     }
-    if (!paragraphs.length) throw new Error('This PDF has no selectable text. Scanned pages require OCR before conversion.');
+    if (sections.length === skipped) throw new Error('This PDF has no selectable text or images that can be copied.');
 
-    const word = new Document({ sections: [{ children: paragraphs }] });
-    wordUrl = URL.createObjectURL(await Packer.toBlob(word));
+    const word = new docx.Document({ sections });
+    wordUrl = URL.createObjectURL(await docx.Packer.toBlob(word));
     wordDownload.href = wordUrl;
     wordDownload.download = stem(file) + '.docx';
     wordDownload.hidden = false;
     status(feedback, skipped
-      ? `Word document ready. Pages without selectable text were skipped (${skipped}).`
-      : 'Your Word document is ready.');
+      ? `Word document ready. Pages without selectable text or images were left blank (${skipped}).`
+      : 'Your Word document is ready. Review the layout before printing.');
   }
 
   // Loads the current MediaPipe Tasks selfie-segmentation model (ImageSegmenter
@@ -208,25 +210,26 @@ if (typeof document !== 'undefined') {
     return segmenterPromise;
   }
 
-  // Composites the segmentation mask (0..1 foreground probability per pixel)
-  // over a white background.
+  // Scale the model mask to the source image before compositing onto white.
   function compositeOverWhite(source, target, mask) {
-    const sourceContext = source.getContext('2d');
-    const sourceData = sourceContext.getImageData(0, 0, source.width, source.height);
-    const alphaCanvas = document.createElement('canvas');
-    alphaCanvas.width = source.width;
-    alphaCanvas.height = source.height;
-    const alphaContext = alphaCanvas.getContext('2d');
-    const alphaImage = alphaContext.createImageData(source.width, source.height);
-    alphaImage.data.set(sourceData.data);
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = mask.width;
+    maskCanvas.height = mask.height;
+    const maskContext = maskCanvas.getContext('2d');
+    const alphaImage = maskContext.createImageData(mask.width, mask.height);
+    const probabilities = mask.getAsFloat32Array();
     for (let i = 3, p = 0; i < alphaImage.data.length; i += 4, p++) {
-      alphaImage.data[i] = Math.round(mask[p] * 255);
+      alphaImage.data[i] = Math.round(probabilities[p] * 255);
     }
-    alphaContext.putImageData(alphaImage, 0, 0);
+    maskContext.putImageData(alphaImage, 0, 0);
+
     const context = target.getContext('2d');
+    context.drawImage(source, 0, 0);
+    context.globalCompositeOperation = 'destination-in';
+    context.drawImage(maskCanvas, 0, 0, target.width, target.height);
+    context.globalCompositeOperation = 'destination-over';
     context.fillStyle = '#fff';
     context.fillRect(0, 0, target.width, target.height);
-    context.drawImage(alphaCanvas, 0, 0);
   }
 
   const editor = byId('photo-editor');
@@ -257,6 +260,8 @@ if (typeof document !== 'undefined') {
     preview.height = outH;
     const context = preview.getContext('2d');
     context.imageSmoothingQuality = 'high';
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, outW, outH);
     context.drawImage(portrait, left, top, boxW, boxH, 0, 0, outW, outH);
     preview.setAttribute('aria-label',
       `Preview of your ${photoSize.name} ID photo on a white background`);
@@ -286,15 +291,16 @@ if (typeof document !== 'undefined') {
     const result = document.createElement('canvas');
     result.width = source.width;
     result.height = source.height;
+    let segmentation;
     try {
-      const segmentation = await segmenter.segment(source);
-      const mask = segmentation.confidenceMasks?.[0]?.getAsFloat32Array?.();
+      segmentation = segmenter.segment(source);
+      const mask = segmentation.confidenceMasks?.[0];
       if (!mask) throw new Error('Missing segmentation result');
       compositeOverWhite(source, result, mask);
     } catch {
       throw new Error('Could not replace the background. Try another photo or use a browser with WebGL enabled.');
     } finally {
-      await segmenter.close().catch(() => {});
+      segmentation?.close();
     }
     portrait = result;
     photoName = stem(file);

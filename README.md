@@ -9,6 +9,7 @@ step, no framework, no backend.**
 - `index.html` — page structure and content.
 - `app.js` — services & prices data, the pricing tabs, and the price estimator.
 - `customer-tools.js` — client-side PDF-to-Word and white-background ID-photo tools.
+- `pdf-word-layout.js` — reconstructs editable Word layout from PDF coordinates and ruled grids.
 - `styles.css` — styling.
 - `assets/print-samples.jpg` — hero image.
 - `assets/favicon.svg` — site icon.
@@ -22,9 +23,8 @@ Plain static files, so serve the folder with any static server:
 python3 -m http.server 8000   # or: npm run serve
 ```
 
-then open <http://localhost:8000>. Opening `index.html` directly from disk also
-works, but a local server is recommended because the customer tools fetch
-libraries from a CDN.
+then open <http://localhost:8000>. You can also open `index.html` directly.
+The customer tools need an internet connection to load their libraries.
 
 ## Run the tests
 
@@ -81,8 +81,13 @@ to a GA4 measurement ID to enable it; left empty, no third-party script loads.
 
 ## Known limitations
 
-- PDF-to-Word extracts selectable text only: layout, images, and scanned
-  (OCR-required) pages are not preserved.
+- PDF-to-Word uses text positions, font metadata, and straight vector lines to
+  approximate margins, alignment, spacing, and simple ruled tables. Embedded
+  fonts are referenced by name when available. Word may substitute fonts.
+  Embedded photos, table screenshots, image-based scans, and vertical bar
+  charts with recognizable axes and gridlines are copied as pictures near
+  their original positions. Chart labels stay with the picture. Complex columns,
+  merged cells, other vector graphics, and rotated text may differ or be omitted.
 - The third-party libraries are still loaded from a CDN (jsDelivr). Vendoring
   them into the repo would remove the runtime dependency and supply-chain
   exposure, but is a deliberate, larger change: the MediaPipe model and the
