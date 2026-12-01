@@ -10,8 +10,9 @@ const appSource = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
 const idPhoto = new Script(`${idPhotoSource}\nidPhoto`).runInContext(createContext({ Uint8Array, Uint8ClampedArray }));
 const { stem } = new Script(`${idPhotoSource}\n${toolsSource}\n({ stem })`).runInContext(createContext({ Uint8Array }));
 const {
-  sizes, computeCrop, cropPosition, dragCrop, zoomCrop, cropDpi, refineAlpha, refineAlphaChannel,
-  maskCoverage, faceGeometry, fitCropToFace, reviewFaces, fitWarnings, packages, packagesFor,
+  sizes, computeCrop, cropPosition, dragCrop, zoomCrop, cropDpi, refineAlpha,
+  maskCoverage, resizeChannel, boxFilter, keepMainPerson, guidedFilter, refineMatte, estimateBackground,
+  compositeOnWhite, faceGeometry, fitCropToFace, reviewFaces, fitWarnings, packages, packagesFor,
   layoutSheet, applyJfifDpi, sizeBySlug,
 } = idPhoto;
 
@@ -177,12 +178,122 @@ test('refineAlpha removes faint background and keeps the person solid', () => {
   close(refineAlpha(0.5), 0.5);
   assert.equal(refineAlpha(0.8), 1);
   assert.ok(refineAlpha(0.4) < refineAlpha(0.6));
-  const pixels = new Uint8ClampedArray([9, 9, 9, 50, 9, 9, 9, 128, 9, 9, 9, 230]);
-  refineAlphaChannel(pixels);
-  assert.deepEqual([...pixels.slice(0, 3)], [9, 9, 9]); // colour is untouched
-  assert.equal(pixels[3], 0);
-  assert.ok(pixels[7] > 120 && pixels[7] < 136);
-  assert.equal(pixels[11], 255);
+});
+
+// A synthetic selfie: a skin-coloured disc (the person) on a grey-blue room,
+// plus the kind of blocky, low-resolution mask the selfie model returns, with
+// a stray patch of the room marked as "person" in one corner.
+const scene = (() => {
+  const w = 96;
+  const h = 96;
+  const cx = 48;
+  const cy = 52;
+  const radius = 28;
+  const inside = (x, y) => Math.hypot(x + 0.5 - cx, y + 0.5 - cy) < radius;
+  const person = [200, 150, 120];
+  const room = [110, 125, 140];
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const truth = new Float32Array(w * h);
+  const mask = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      truth[i] = inside(x, y) ? 1 : 0;
+      rgba.set([...(truth[i] ? person : room), 255], i * 4);
+      // 4 px blocks, decided by each block's centre: a 256 × 256 model mask
+      // stretched over a 1024 px photo looks like this.
+      mask[i] = inside(Math.floor(x / 4) * 4 + 2, Math.floor(y / 4) * 4 + 2) ? 0.9 : 0.05;
+      if (x < 10 && y < 10) mask[i] = 0.8; // stray patch of the room
+    }
+  }
+  return { w, h, rgba, truth, mask, person, room, seed: { x: cx, y: cy } };
+})();
+const meanError = (a, b) => a.reduce((sum, value, i) => sum + Math.abs(value - b[i]), 0) / a.length;
+
+test('resizeChannel resizes a mask with bilinear sampling', () => {
+  const out = resizeChannel(new Float32Array([0, 1, 0, 1]), 2, 2, 4, 2);
+  assert.equal(out.length, 8);
+  assert.deepEqual(plain([...out.slice(0, 4)]), [0, 0.25, 0.75, 1]);
+  assert.deepEqual(plain([...resizeChannel(new Float32Array(9).fill(0.4), 3, 3, 5, 7)].map(v => +v.toFixed(5))), new Array(35).fill(0.4));
+});
+
+test('boxFilter averages over a window clipped at the borders', () => {
+  const src = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const out = boxFilter(src, 3, 3, 1);
+  close(out[4], 5); // full 3 × 3 window
+  close(out[0], (1 + 2 + 4 + 5) / 4); // corner window is 2 × 2
+  close(out[1], (1 + 2 + 3 + 4 + 5 + 6) / 6);
+  assert.ok([...boxFilter(new Float32Array(50).fill(0.3), 10, 5, 7)].every(v => Math.abs(v - 0.3) < 1e-6));
+});
+
+test('keepMainPerson keeps the region under the face and drops stray patches', () => {
+  const { w, h, mask, seed } = scene;
+  const kept = keepMainPerson(mask, w, h, seed, 0);
+  assert.equal(kept[seed.y * w + seed.x], mask[seed.y * w + seed.x]);
+  assert.equal(kept[0], 0); // the stray corner patch is gone
+  // Without a seed the largest region wins; a seed on the patch keeps the patch.
+  assert.equal(keepMainPerson(mask, w, h, null, 0)[0], 0);
+  close(keepMainPerson(mask, w, h, { x: 2, y: 2 }, 0)[0], 0.8);
+  // Growing keeps the soft edge just outside the confident area.
+  const edge = mask.findIndex((value, i) => value < 0.5 && mask[i + 1] >= 0.5 && Math.floor(i / w) === seed.y);
+  assert.equal(keepMainPerson(mask, w, h, seed, 0)[edge], 0);
+  assert.equal(keepMainPerson(mask, w, h, seed, 2)[edge], mask[edge]);
+  assert.ok(keepMainPerson(new Float32Array(16), 4, 4, null).every(value => value === 0));
+});
+
+test('guidedFilter snaps a blurry mask to the edges in the photo', () => {
+  const { w, h, rgba, truth } = scene;
+  const blurry = boxFilter(truth, w, h, 4);
+  const snapped = guidedFilter(rgba, blurry, w, h, 4, 1e-4);
+  // Across the person's left edge (x = 19 | 20) the blurry mask ramps up over
+  // 8 px; the filtered one jumps right at the colour edge.
+  const at = x => 52 * w + x;
+  assert.ok(blurry[at(20)] - blurry[at(19)] < 0.15);
+  assert.ok(snapped[at(20)] - snapped[at(19)] > 0.4);
+  assert.ok(snapped[at(19)] < 0.5 && snapped[at(20)] > 0.5);
+  close(guidedFilter(rgba, new Float32Array(w * h).fill(0.7), w, h, 4)[100], 0.7, 1e-3);
+});
+
+test('refineMatte turns a blocky, noisy model mask into a clean, smooth matte', () => {
+  const { w, h, rgba, truth, mask, seed } = scene;
+  const alpha = refineMatte(rgba, mask, w, h, seed);
+  assert.equal(alpha.length, w * h);
+  assert.ok(alpha.every(value => value >= 0 && value <= 1));
+  assert.equal(alpha[seed.y * w + seed.x], 1);
+  assert.equal(alpha[0], 0); // stray patch removed
+  assert.equal(alpha[5 * w + 90], 0); // room
+  // The blocky staircase follows the person's real outline much more closely.
+  assert.ok(meanError(alpha, truth) < meanError(keepMainPerson(mask.map(v => (v >= 0.5 ? 1 : 0)), w, h, seed, 0), truth) * 0.7);
+});
+
+test('estimateBackground finds the old background colour next to the person', () => {
+  const { w, h, rgba, truth, room } = scene;
+  const background = estimateBackground(rgba, truth, w, h, 6);
+  const edge = (52 * w + 21) * 3; // just outside the disc's left edge
+  assert.deepEqual(plain([...background.slice(edge, edge + 3)].map(Math.round)), room);
+  const empty = estimateBackground(rgba, new Float32Array(w * h).fill(1), w, h, 2);
+  assert.deepEqual(plain([...empty.slice(0, 3)]), [255, 255, 255]);
+});
+
+test('compositeOnWhite puts the person on white and removes the old background from soft edges', () => {
+  const room = [40, 120, 40];
+  const person = [200, 150, 120];
+  // Three pixels: background, a 50/50 hair edge, solid person.
+  const mix = person.map((value, c) => (value + room[c]) / 2);
+  const pixels = new Uint8ClampedArray([...room, 255, ...mix, 255, ...person, 255]);
+  const alpha = new Float32Array([0, 0.5, 1]);
+  const background = new Float32Array([...room, ...room, ...room]);
+  compositeOnWhite(pixels, 3, 1, alpha, background, 3, 1);
+  assert.deepEqual(plain([...pixels]), [
+    255, 255, 255, 255,
+    ...person.map(value => Math.round(value / 2 + 127.5)), 255, // no green fringe
+    ...person, 255,
+  ]);
+  // A small matte is sampled across a larger photo.
+  const big = new Uint8ClampedArray(4 * 4 * 4).fill(100);
+  compositeOnWhite(big, 4, 4, new Float32Array([1, 0, 1, 0]), new Float32Array(12).fill(100), 2, 2);
+  assert.equal(big[0], 100);
+  assert.equal(big[3 * 4], 255);
 });
 
 test('maskCoverage measures how much of the photo is the person', () => {
