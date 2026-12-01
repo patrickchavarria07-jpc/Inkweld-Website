@@ -12,7 +12,8 @@ step, no framework, no backend.**
 - `id-photo.js` — pure ID-photo logic (sizes, crop math, mask clean-up, face fitting, print-sheet layout, 300 dpi JPEG tagging).
 - `pdf-word-layout.js` — reconstructs editable Word layout from PDF coordinates and ruled grids.
 - `styles.css` — styling.
-- `assets/print-samples.jpg` — hero image.
+- `assets/print-samples-circle.webp` — hero image (the print-samples circle from the shop banner, transparent background).
+- `assets/print-samples.jpg` — social-share preview image (`og:image`).
 - `assets/favicon.svg` — site icon.
 - `tests/` — Node unit tests for the pricing, ID-photo, and PDF-layout logic.
 
