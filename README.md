@@ -44,6 +44,11 @@ npm test
   column). Keep the two arrays in sync — the table degrades gracefully and logs
   a console warning if a row is missing. The **price estimator** on the page uses
   the same data, so it stays in sync automatically.
+- **Example images** also live in the `services` array. A service's `image`
+  (plus `imageAlt`) is shown beside the panel title; a label row can carry a
+  third value — a path under `assets/services/` — to show a thumbnail beside
+  that price row (used by Document Printing and Photocopy). The tests check
+  that every referenced file exists.
 - **Phone number** currently appears in `index.html` (header, note, footer) and
   in `renderProducts()` in `app.js`. Update every occurrence, or move it to one
   shared config.

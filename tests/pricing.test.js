@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
 
 const pricingSource = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
@@ -27,6 +28,23 @@ test('price data rows match their labels for every priced service', () => {
     for (const row of service.prices) {
       assert.ok(Array.isArray(row), `${service.id} price row must be an array`);
     }
+  }
+});
+
+test('document and photocopy rows carry example images that exist on disk', () => {
+  for (const id of ['document', 'photocopy']) {
+    const service = services.find(service => service.id === id);
+    for (const [label, , image] of service.labels) {
+      assert.ok(image, `${id} row "${label}" is missing its example image`);
+      assert.ok(existsSync(fileURLToPath(new URL(`../${image}`, import.meta.url))), `${image} does not exist`);
+    }
+  }
+});
+
+test('service header example images exist on disk', () => {
+  for (const service of services) {
+    if (!service.image) continue;
+    assert.ok(existsSync(fileURLToPath(new URL(`../${service.image}`, import.meta.url))), `${service.image} does not exist`);
   }
 });
 
@@ -64,8 +82,15 @@ test('estimateTotal clamps quantity to at least one copy', () => {
 test('renderTable renders one row per label and escapes the data', () => {
   const document = services.find(service => service.id === 'document');
   const html = renderTable({ ...document, id: 'document' });
-  assert.match(html, /<tr><th scope="row">Black &amp; White/);
+  assert.match(html, /<tr><th scope="row" class="has-thumb">Black &amp; White/);
   assert.match(html, /<td>₱4<\/td>/);
+  assert.match(html, /<img class="row-thumb" src="assets\/services\/bw-text\.webp" alt=""/);
+});
+
+test('renderTable omits the thumbnail when a row has no example image', () => {
+  const html = renderTable({ columns: ['A', 'B'], labels: [['x', 'detail']], prices: [[1]], id: 'x' });
+  assert.match(html, /<tr><th scope="row">x/);
+  assert.doesNotMatch(html, /row-thumb/);
 });
 
 test('renderTable handles a missing price row without throwing', () => {

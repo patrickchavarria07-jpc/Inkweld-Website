@@ -81,12 +81,16 @@ h1 em { font-style: normal; color: #8ce3f1; }
 .panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 20px; padding: 21px 24px; color: white; background: var(--slate); }
 .panel-head h3 { font-size: clamp(1.25rem, 3vw, 1.65rem); }
 .panel-head p { color: #c2f0f6; font-size: .9rem; font-weight: 700; }
+.panel-head-copy { display: grid; gap: 3px; }
+.panel-image { flex-shrink: 0; align-self: center; height: 82px; width: auto; background: white; border-radius: 10px; padding: 5px; }
 .table-wrap { padding: 4px 24px 14px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 13px 8px; border-bottom: 1px solid var(--line); }
 thead th { color: var(--muted); font-size: .875rem; }
 th:first-child { text-align: left; }
 tbody th { font-weight: 650; }
+tbody th.has-thumb { position: relative; padding-left: 52px; }
+.row-thumb { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); width: 34px; height: auto; background: white; border: 1px solid var(--line); border-radius: 6px; }
 td { text-align: center; color: #086677; font-weight: 800; white-space: nowrap; }
 tbody tr:last-child > * { border-bottom: 0; }
 .detail { display: inline-block; color: var(--muted); font-size: .875rem; font-weight: 500; }
@@ -170,8 +174,11 @@ footer h2 { font-size: 1rem; }
   .order-grid { grid-template-columns: 1fr; }
   .pricing { padding-block: 32px 42px; }
   .panel-head, .custom { padding: 15px; }
+  .panel-image { height: 64px; border-radius: 8px; padding: 4px; }
   .table-wrap { padding-inline: 10px; }
   th, td { padding-inline: 5px; font-size: .875rem; }
+  tbody th.has-thumb { padding-left: 42px; }
+  .row-thumb { left: 5px; width: 28px; border-radius: 5px; }
   .detail { display: block; margin-top: 2px; }
   .footer-grid { grid-template-columns: 1fr; justify-items: start; }
   .tool-grid { grid-template-columns: 1fr; }

@@ -1,10 +1,12 @@
+// Each print type carries an example image (assets/services/) rendered as a
+// thumbnail beside its price row, so customers can see what they are ordering.
 const documentTypes = [
-  ['Black & White', 'Text Only'],
-  ['Black & White', 'Image With Text'],
-  ['Colored', 'Text Only'],
-  ['Colored', 'Image With Text'],
-  ['Full Image', 'Black & White'],
-  ['Full Image', 'Colored'],
+  ['Black & White', 'Text Only', 'assets/services/bw-text.webp'],
+  ['Black & White', 'Image With Text', 'assets/services/bw-image.webp'],
+  ['Colored', 'Text Only', 'assets/services/color-text.webp'],
+  ['Colored', 'Image With Text', 'assets/services/color-image.webp'],
+  ['Full Image', 'Black & White', 'assets/services/full-bw.webp'],
+  ['Full Image', 'Colored', 'assets/services/full-color.webp'],
 ];
 
 const photoSizes = [
@@ -40,6 +42,8 @@ const services = [
     id: 'photocopy',
     name: 'Photocopy',
     note: 'Add ₱1 for back-to-back',
+    image: 'assets/services/photocopy.webp',
+    imageAlt: 'Two stacked photocopy sheets with grey text lines',
     columns: ['Copy type', 'Short', 'A4', 'Long'],
     labels: documentTypes,
     prices: [[3, 4, 5], [4, 5, 6], [4, 5, 6], [5, 6, 7], [7, 8, 9], [8, 9, 10]],
@@ -48,6 +52,8 @@ const services = [
     id: 'photo',
     name: 'Photo Printing',
     note: 'RC Satin Photopaper',
+    image: 'assets/services/photo.webp',
+    imageAlt: 'A stack of photo prints in wallet, 4R and A4 sizes showing a mountain and sun picture',
     columns: ['Photo size', 'Price'],
     labels: photoSizes,
     prices: [[5], [8], [15], [20], [25], [30], [35], [40]],
@@ -55,6 +61,8 @@ const services = [
   {
     id: 'rush-id',
     name: 'Rush ID',
+    image: 'assets/services/rush-id.webp',
+    imageAlt: 'An ID photo sheet with six passport-size portraits ready to be cut',
     columns: ['Package', 'Price'],
     labels: idPackages,
     prices: [[50], [50], [50], [60], [60], [60]],
@@ -63,6 +71,8 @@ const services = [
     id: 'laminating',
     name: 'Laminating',
     note: 'Laminating Film 125 mic',
+    image: 'assets/services/laminating.webp',
+    imageAlt: 'A laminating pouch sealing a document inside glossy film',
     columns: ['Film size', 'Price'],
     labels: photoSizes,
     prices: [[10], [15], [25], [30], [35], [40], [45], [50]],
@@ -70,6 +80,8 @@ const services = [
   {
     id: 'custom',
     name: 'Custom / Other Products',
+    image: 'assets/services/custom.webp',
+    imageAlt: 'Custom print products: business cards, a heart magnet, and a small notepad',
     title: 'Other Products & Custom Services',
     products: [
       'Business Card (220 GSM)', 'Sticker Printing', 'Personalized Ref Magnet',
@@ -90,14 +102,18 @@ function escapeHtml(value) {
 
 function renderTable({ columns, labels, prices, id }) {
   const headings = columns.map(column => `<th scope="col">${escapeHtml(column)}</th>`).join('');
-  const rows = labels.map(([label, detail], index) => {
+  const rows = labels.map(([label, detail, image], index) => {
     const rowPrices = prices[index];
     if (!Array.isArray(rowPrices)) {
       // Degrade gracefully instead of breaking the whole price list at load.
       console.warn(`[prices] "${id}": missing price row for "${label}".`);
     }
     const cells = (rowPrices ?? []).map(price => `<td>₱${escapeHtml(price)}</td>`).join('');
-    return `<tr><th scope="row">${escapeHtml(label)} <span class="detail">${escapeHtml(detail)}</span></th>${cells}</tr>`;
+    // Optional example image for the row (document printing / photocopy).
+    const thumb = image
+      ? `<img class="row-thumb" src="${escapeHtml(image)}" alt="" width="240" height="300" loading="lazy">`
+      : '';
+    return `<tr><th scope="row"${image ? ' class="has-thumb"' : ''}>${escapeHtml(label)} <span class="detail">${escapeHtml(detail)}</span>${thumb}</th>${cells}</tr>`;
   }).join('');
 
   return `<div class="table-wrap">
@@ -154,8 +170,11 @@ if (typeof document !== 'undefined') {
     panelList.innerHTML = services.map(service => `
       <section class="panel" role="tabpanel" id="panel-${service.id}" aria-labelledby="tab-${service.id}" tabindex="0" hidden>
         <header class="panel-head">
-          <h3 id="title-${service.id}">${escapeHtml(service.title ?? `${service.name} Price List`)}</h3>
-          ${service.note ? `<p>${escapeHtml(service.note)}</p>` : ''}
+          <div class="panel-head-copy">
+            <h3 id="title-${service.id}">${escapeHtml(service.title ?? `${service.name} Price List`)}</h3>
+            ${service.note ? `<p>${escapeHtml(service.note)}</p>` : ''}
+          </div>
+          ${service.image ? `<img class="panel-image" src="${escapeHtml(service.image)}" alt="${escapeHtml(service.imageAlt ?? '')}" width="240" height="300" loading="lazy">` : ''}
         </header>
         ${service.products ? renderProducts(service.products) : renderTable(service)}
       </section>
