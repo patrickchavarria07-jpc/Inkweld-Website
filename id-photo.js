@@ -108,12 +108,266 @@ const idPhoto = (() => {
     return t * t * (3 - 2 * t);
   }
 
-  // Apply refineAlpha to the alpha channel of RGBA pixel data, in place.
-  function refineAlphaChannel(data, low, high) {
-    const table = new Uint8ClampedArray(256);
-    for (let value = 0; value < 256; value++) table[value] = Math.round(refineAlpha(value / 255, low, high) * 255);
-    for (let i = 3; i < data.length; i += 4) data[i] = table[data[i]];
-    return data;
+  // ---------------------------------------------------------------------------
+  // Background removal. The selfie model only sees a 256 × 256 copy of the
+  // photo, so its mask is soft and blocky and can include stray patches of the
+  // room. The steps below clean it up using the photo itself. All work on
+  // single-channel Float32Arrays (0–1) and RGBA Uint8 pixel data.
+
+  // Resize a single-channel image with bilinear sampling (pixel centres aligned).
+  function resizeChannel(src, sw, sh, dw, dh) {
+    const out = new Float32Array(dw * dh);
+    const sx = sw / dw;
+    const sy = sh / dh;
+    for (let y = 0; y < dh; y++) {
+      const fy = clamp((y + 0.5) * sy - 0.5, 0, sh - 1);
+      const y0 = Math.floor(fy);
+      const y1 = Math.min(sh - 1, y0 + 1);
+      const wy = fy - y0;
+      for (let x = 0; x < dw; x++) {
+        const fx = clamp((x + 0.5) * sx - 0.5, 0, sw - 1);
+        const x0 = Math.floor(fx);
+        const x1 = Math.min(sw - 1, x0 + 1);
+        const wx = fx - x0;
+        const top = src[y0 * sw + x0] * (1 - wx) + src[y0 * sw + x1] * wx;
+        const bottom = src[y1 * sw + x0] * (1 - wx) + src[y1 * sw + x1] * wx;
+        out[y * dw + x] = top * (1 - wy) + bottom * wy;
+      }
+    }
+    return out;
+  }
+
+  // Mean over a (2r + 1)² window, clipped at the borders. Separable running
+  // sums, so the cost does not depend on r.
+  function boxFilter(src, w, h, r, out = new Float32Array(src.length), tmp = new Float32Array(src.length)) {
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let sum = 0;
+      for (let x = 0; x < Math.min(r, w - 1) + 1; x++) sum += src[row + x];
+      for (let x = 0; x < w; x++) {
+        const lo = Math.max(0, x - r);
+        const hi = Math.min(w - 1, x + r);
+        tmp[row + x] = sum / (hi - lo + 1);
+        if (x + r + 1 < w) sum += src[row + x + r + 1];
+        if (x - r >= 0) sum -= src[row + x - r];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      for (let y = 0; y < Math.min(r, h - 1) + 1; y++) sum += tmp[y * w + x];
+      for (let y = 0; y < h; y++) {
+        const lo = Math.max(0, y - r);
+        const hi = Math.min(h - 1, y + r);
+        out[y * w + x] = sum / (hi - lo + 1);
+        if (y + r + 1 < h) sum += tmp[(y + r + 1) * w + x];
+        if (y - r >= 0) sum -= tmp[(y - r) * w + x];
+      }
+    }
+    return out;
+  }
+
+  // Keep only the person: the connected region of the mask under `seed` (the
+  // face centre, in mask pixels) or else the largest region, plus any region at
+  // least a quarter of its size. Stray patches of the room are removed. The kept
+  // area is grown by `grow` pixels so its soft edges survive.
+  function keepMainPerson(mask, w, h, seed = null, grow = 2) {
+    const labels = new Int32Array(w * h);
+    const sizes = [0];
+    const stack = new Int32Array(w * h);
+    for (let start = 0; start < w * h; start++) {
+      if (labels[start] || mask[start] < 0.5) continue;
+      const label = sizes.length;
+      let size = 0;
+      let top = 0;
+      stack[top++] = start;
+      labels[start] = label;
+      while (top) {
+        const index = stack[--top];
+        size++;
+        const x = index % w;
+        for (const next of [index - w, index + w, x > 0 ? index - 1 : -1, x < w - 1 ? index + 1 : -1]) {
+          if (next >= 0 && next < w * h && !labels[next] && mask[next] >= 0.5) {
+            labels[next] = label;
+            stack[top++] = next;
+          }
+        }
+      }
+      sizes.push(size);
+    }
+    if (sizes.length === 1) return new Float32Array(w * h);
+    let main = 0;
+    if (seed) {
+      const sx = clamp(Math.round(seed.x), 0, w - 1);
+      const sy = clamp(Math.round(seed.y), 0, h - 1);
+      main = labels[sy * w + sx];
+    }
+    if (!main) main = sizes.indexOf(Math.max(...sizes.slice(1)));
+    const keep = sizes.map(size => size >= sizes[main] * 0.25);
+    const kept = new Float32Array(w * h);
+    for (let i = 0; i < kept.length; i++) kept[i] = labels[i] && keep[labels[i]] ? 1 : 0;
+    const grown = grow > 0 ? boxFilter(kept, w, h, grow) : kept;
+    const out = new Float32Array(w * h);
+    for (let i = 0; i < out.length; i++) out[i] = grown[i] > 0 ? mask[i] : 0;
+    return out;
+  }
+
+  // Edge-aware refinement: the guided image filter (He, Sun & Tang) with the
+  // photo's colours as the guide. It snaps the soft, blocky mask to the real
+  // edges of hair, face and clothes, giving a smooth outline. `r` is the window
+  // radius in pixels; `eps` controls how strongly it follows colour edges.
+  function guidedFilter(rgba, mask, w, h, r, eps = 1e-3) {
+    const n = w * h;
+    const channel = () => new Float32Array(n);
+    const [red, green, blue] = [channel(), channel(), channel()];
+    for (let i = 0; i < n; i++) {
+      red[i] = rgba[i * 4] / 255;
+      green[i] = rgba[i * 4 + 1] / 255;
+      blue[i] = rgba[i * 4 + 2] / 255;
+    }
+    const tmp = channel();
+    const scratch = channel();
+    const box = (src, out = channel()) => boxFilter(src, w, h, r, out, tmp);
+    const product = (a, b) => {
+      for (let i = 0; i < n; i++) scratch[i] = a[i] * b[i];
+      return box(scratch);
+    };
+    const meanR = box(red);
+    const meanG = box(green);
+    const meanB = box(blue);
+    const meanP = box(mask);
+    const covR = product(red, mask);
+    const covG = product(green, mask);
+    const covB = product(blue, mask);
+    const rr = product(red, red);
+    const rg = product(red, green);
+    const rb = product(red, blue);
+    const gg = product(green, green);
+    const gb = product(green, blue);
+    const bb = product(blue, blue);
+    // Reuse the covariance arrays for the per-pixel linear model a·I + b.
+    const aR = covR;
+    const aG = covG;
+    const aB = covB;
+    const b = meanP.slice();
+    for (let i = 0; i < n; i++) {
+      const mr = meanR[i];
+      const mg = meanG[i];
+      const mb = meanB[i];
+      const mp = meanP[i];
+      const cr = covR[i] - mr * mp;
+      const cg = covG[i] - mg * mp;
+      const cb = covB[i] - mb * mp;
+      const vrr = rr[i] - mr * mr + eps;
+      const vrg = rg[i] - mr * mg;
+      const vrb = rb[i] - mr * mb;
+      const vgg = gg[i] - mg * mg + eps;
+      const vgb = gb[i] - mg * mb;
+      const vbb = bb[i] - mb * mb + eps;
+      // Inverse of the symmetric 3 × 3 covariance matrix (adjugate / determinant).
+      const i00 = vgg * vbb - vgb * vgb;
+      const i01 = vrb * vgb - vrg * vbb;
+      const i02 = vrg * vgb - vrb * vgg;
+      const i11 = vrr * vbb - vrb * vrb;
+      const i12 = vrb * vrg - vrr * vgb;
+      const i22 = vrr * vgg - vrg * vrg;
+      const det = vrr * i00 + vrg * i01 + vrb * i02;
+      const ar = (i00 * cr + i01 * cg + i02 * cb) / det;
+      const ag = (i01 * cr + i11 * cg + i12 * cb) / det;
+      const ab = (i02 * cr + i12 * cg + i22 * cb) / det;
+      aR[i] = ar;
+      aG[i] = ag;
+      aB[i] = ab;
+      b[i] = mp - ar * mr - ag * mg - ab * mb;
+    }
+    const meanAR = box(aR, rr);
+    const meanAG = box(aG, rg);
+    const meanAB = box(aB, rb);
+    const meanBias = box(b, gg);
+    const out = channel();
+    for (let i = 0; i < n; i++) {
+      out[i] = clamp(meanAR[i] * red[i] + meanAG[i] * green[i] + meanAB[i] * blue[i] + meanBias[i], 0, 1);
+    }
+    return out;
+  }
+
+  // The full clean-up, tuned on real phone selfies against busy rooms, walls,
+  // sky and sand: keep the person, smooth away the model's blockiness, snap the
+  // outline to the photo's edges, then clear faint leftovers (patches of wall
+  // near the shoulders) while keeping a smooth, anti-aliased edge.
+  // A larger guided-filter window starts copying background texture, so keep
+  // it small. Expects a photo of about 1024 px on the long side.
+  function refineMatte(rgba, mask, w, h, seed = null) {
+    const longSide = Math.max(w, h);
+    const person = keepMainPerson(mask, w, h, seed, Math.max(2, Math.round(longSide / 256)));
+    const smoothing = Math.max(1, Math.round(longSide / 150));
+    const smooth = boxFilter(boxFilter(person, w, h, smoothing), w, h, smoothing);
+    const alpha = guidedFilter(rgba, smooth, w, h, Math.max(2, Math.round(longSide / 120)), 1e-3);
+    for (let i = 0; i < alpha.length; i++) alpha[i] = refineAlpha(alpha[i], 0.35, 0.85);
+    return alpha;
+  }
+
+  // Colour of the old background next to the person, per pixel: a blur of the
+  // photo weighted towards background pixels. Used to take that colour back
+  // out of edge pixels so no coloured fringe is left on the white.
+  function estimateBackground(rgba, alpha, w, h, r) {
+    const n = w * h;
+    const weight = new Float32Array(n);
+    for (let i = 0; i < n; i++) weight[i] = 1 - alpha[i];
+    const tmp = new Float32Array(n);
+    const meanWeight = boxFilter(weight, w, h, r, new Float32Array(n), tmp);
+    const background = new Float32Array(n * 3);
+    const weighted = new Float32Array(n);
+    const mean = new Float32Array(n);
+    for (let c = 0; c < 3; c++) {
+      for (let i = 0; i < n; i++) weighted[i] = rgba[i * 4 + c] * weight[i];
+      boxFilter(weighted, w, h, r, mean, tmp);
+      for (let i = 0; i < n; i++) background[i * 3 + c] = meanWeight[i] > 1e-3 ? mean[i] / meanWeight[i] : 255;
+    }
+    return background;
+  }
+
+  // Composite full-resolution RGBA pixels onto white, in place. `alpha` and
+  // `background` are smaller maps (w × h) sampled bilinearly. Each pixel is
+  // treated as a mix of person colour F and background colour B
+  // (I = αF + (1 − α)B), so the output αF + (1 − α)·white has the old
+  // background's colour removed from soft edges.
+  function compositeOnWhite(pixels, width, height, alpha, background, w, h) {
+    const sx = w / width;
+    const sy = h / height;
+    for (let y = 0; y < height; y++) {
+      const fy = clamp((y + 0.5) * sy - 0.5, 0, h - 1);
+      const y0 = Math.floor(fy);
+      const y1 = Math.min(h - 1, y0 + 1);
+      const wy = fy - y0;
+      for (let x = 0; x < width; x++) {
+        const fx = clamp((x + 0.5) * sx - 0.5, 0, w - 1);
+        const x0 = Math.floor(fx);
+        const x1 = Math.min(w - 1, x0 + 1);
+        const wx = fx - x0;
+        const i00 = y0 * w + x0;
+        const i01 = y0 * w + x1;
+        const i10 = y1 * w + x0;
+        const i11 = y1 * w + x1;
+        const w00 = (1 - wx) * (1 - wy);
+        const w01 = wx * (1 - wy);
+        const w10 = (1 - wx) * wy;
+        const w11 = wx * wy;
+        const a = alpha[i00] * w00 + alpha[i01] * w01 + alpha[i10] * w10 + alpha[i11] * w11;
+        const p = (y * width + x) * 4;
+        if (a >= 0.999) {
+          pixels[p + 3] = 255;
+          continue;
+        }
+        for (let c = 0; c < 3; c++) {
+          const bg = background[i00 * 3 + c] * w00 + background[i01 * 3 + c] * w01 +
+            background[i10 * 3 + c] * w10 + background[i11 * 3 + c] * w11;
+          const foreground = clamp(pixels[p + c] - (1 - a) * bg, 0, 255 * a);
+          pixels[p + c] = Math.round(foreground + (1 - a) * 255);
+        }
+        pixels[p + 3] = 255;
+      }
+    }
+    return pixels;
   }
 
   // Fraction of the mask that is confidently "person".
@@ -273,7 +527,8 @@ const idPhoto = (() => {
   return {
     dpi, sizes, papers, packages, sizeBySlug,
     computeCrop, cropPosition, dragCrop, zoomCrop, cropDpi,
-    refineAlpha, refineAlphaChannel, maskCoverage,
+    refineAlpha, maskCoverage,
+    resizeChannel, boxFilter, keepMainPerson, guidedFilter, refineMatte, estimateBackground, compositeOnWhite,
     faceGeometry, fitCropToFace, reviewFaces, fitWarnings, packagesFor, layoutSheet, applyJfifDpi,
   };
 })();

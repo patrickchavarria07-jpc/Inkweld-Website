@@ -194,41 +194,38 @@ if (typeof document !== 'undefined') {
     return detectorPromise;
   }
 
-  // Upscale the model's low-resolution person mask to the photo size first and
-  // then sharpen it, so edges are smooth without being blurry and the old
-  // background does not show through faintly. Returns the person coverage.
-  function compositeOverWhite(source, target, mask) {
+  // Replace the background with white. The model's mask is soft and blocky and
+  // can include bits of the room, so it is cleaned up against a copy of the
+  // photo at most `matteSide` px wide (see idPhoto.refineMatte), then applied
+  // to the full-size photo with the old background's colour removed from the
+  // soft edges. `face` (optional) marks which region is the customer.
+  // Returns the person coverage.
+  const matteSide = 1024;
+  function compositeOverWhite(source, target, mask, face) {
     const probabilities = mask.getAsFloat32Array();
-    const lowRes = document.createElement('canvas');
-    lowRes.width = mask.width;
-    lowRes.height = mask.height;
-    const lowResContext = lowRes.getContext('2d');
-    const lowResImage = lowResContext.createImageData(mask.width, mask.height);
-    for (let i = 3, p = 0; i < lowResImage.data.length; i += 4, p++) {
-      lowResImage.data[i] = Math.round(probabilities[p] * 255);
-    }
-    lowResContext.putImageData(lowResImage, 0, 0);
+    const { width, height } = source;
+    const scale = Math.min(1, matteSide / Math.max(width, height));
+    const w = Math.max(1, Math.round(width * scale));
+    const h = Math.max(1, Math.round(height * scale));
+    const guide = document.createElement('canvas');
+    guide.width = w;
+    guide.height = h;
+    const guideContext = guide.getContext('2d', { willReadFrequently: true });
+    guideContext.imageSmoothingQuality = 'high';
+    guideContext.drawImage(source, 0, 0, w, h);
+    const small = guideContext.getImageData(0, 0, w, h).data;
+    guide.width = guide.height = 0;
 
-    const alpha = document.createElement('canvas');
-    alpha.width = target.width;
-    alpha.height = target.height;
-    const alphaContext = alpha.getContext('2d', { willReadFrequently: true });
-    alphaContext.imageSmoothingEnabled = true;
-    alphaContext.imageSmoothingQuality = 'high';
-    alphaContext.drawImage(lowRes, 0, 0, alpha.width, alpha.height);
-    const pixels = alphaContext.getImageData(0, 0, alpha.width, alpha.height);
-    idPhoto.refineAlphaChannel(pixels.data);
-    alphaContext.putImageData(pixels, 0, 0);
+    const personMask = idPhoto.resizeChannel(probabilities, mask.width, mask.height, w, h);
+    const seed = face ? { x: face.centerX * w / width, y: face.eyeY * h / height } : null;
+    const alpha = idPhoto.refineMatte(small, personMask, w, h, seed);
+    const background = idPhoto.estimateBackground(small, alpha, w, h, Math.max(4, Math.round(Math.max(w, h) / 40)));
 
-    const context = target.getContext('2d');
+    const context = target.getContext('2d', { willReadFrequently: true });
     context.drawImage(source, 0, 0);
-    context.globalCompositeOperation = 'destination-in';
-    context.drawImage(alpha, 0, 0);
-    context.globalCompositeOperation = 'destination-over';
-    context.fillStyle = '#fff';
-    context.fillRect(0, 0, target.width, target.height);
-    context.globalCompositeOperation = 'source-over';
-    lowRes.width = lowRes.height = alpha.width = alpha.height = 0;
+    const pixels = context.getImageData(0, 0, width, height);
+    idPhoto.compositeOnWhite(pixels.data, width, height, alpha, background, w, h);
+    context.putImageData(pixels, 0, 0);
     return idPhoto.maskCoverage(probabilities);
   }
 
@@ -448,6 +445,7 @@ if (typeof document !== 'undefined') {
         console.warn('[photo] Face detection failed.', error);
       }
     }
+    ({ face, warnings: faceWarnings } = idPhoto.reviewFaces(detections, source.width, source.height));
     const result = document.createElement('canvas');
     result.width = source.width;
     result.height = source.height;
@@ -457,7 +455,7 @@ if (typeof document !== 'undefined') {
       segmentation = segmenter.segment(source);
       const mask = segmentation.confidenceMasks?.[0];
       if (!mask) throw new Error('Missing segmentation result');
-      coverage = compositeOverWhite(source, result, mask);
+      coverage = compositeOverWhite(source, result, mask, face);
     } catch (error) {
       console.error('[photo] Background replacement failed.', error);
       throw new Error('Could not replace the background. Try another photo or use a browser with WebGL enabled.');
@@ -467,12 +465,13 @@ if (typeof document !== 'undefined') {
     }
     if (coverage < minPersonCoverage) {
       result.width = result.height = 0;
+      face = null;
+      faceWarnings = [];
       throw new Error('We couldn’t find a person in this photo. Use a front-facing portrait of one person against a plain background.');
     }
 
     portrait = result;
     photoName = stem(file);
-    ({ face, warnings: faceWarnings } = idPhoto.reviewFaces(detections, result.width, result.height));
     recenter.hidden = !face;
     const fit = fitToFace();
     if (!fit) setCrop({ zoom: 1, x: 50, y: 50 });
