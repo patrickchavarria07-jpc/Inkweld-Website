@@ -1,58 +1,8 @@
-// Pure helpers (no DOM), also used by the Node tests.
-
-const idPhotoSizes = [
-  { name: '1 × 1 inch', slug: '1x1', width: 1, height: 1 },
-  { name: '2 × 2 inches', slug: '2x2', width: 2, height: 2 },
-  { name: '3 × 3 inches', slug: '3x3', width: 3, height: 3 },
-  { name: 'Passport (3.5 × 4.5 cm)', slug: 'passport', width: 3.5 / 2.54, height: 4.5 / 2.54 },
-];
+// Browser wiring for the customer tools. The pure ID-photo logic lives in
+// id-photo.js (loaded first); `stem` is shared and also used by the Node tests.
 
 function stem(file) {
   return file.name.replace(/\.[^.]+$/, '') || 'inkweld';
-}
-
-// Returns the crop rectangle (in source pixels) and output pixel size for a
-// target physical photo size. Handles both square and rectangular (passport)
-// sizes. `x`/`y` are 0-100 position percentages; `zoom` > 1 magnifies.
-function computeCrop({
-  sourceWidth, sourceHeight, width, height, dpi = 300, zoom = 1, x = 50, y = 50,
-}) {
-  const ratio = width / height;
-  const scale = 1 / zoom;
-  // Largest box with the target aspect ratio that still fits the source.
-  const boxH = Math.min(sourceHeight, sourceWidth / ratio) * scale;
-  const boxW = boxH * ratio;
-  const verticalSlack = sourceHeight - boxH;
-  // Keep vertical positioning available even when the crop spans the full height.
-  const verticalTravel = Math.max(verticalSlack, boxH * 0.3);
-  return {
-    left: (sourceWidth - boxW) * x / 100,
-    top: verticalSlack / 2 + verticalTravel * (y / 100 - 0.5),
-    boxW,
-    boxH,
-    outW: Math.round(width * dpi),
-    outH: Math.round(height * dpi),
-  };
-}
-
-// Rewrite or insert a JFIF APP0 segment marking the image as 300 dots per inch.
-// APP0 layout after SOI + marker + length: "JFIF\0" (idx 6-10), version (11-12),
-// units (13), Xdensity (14-15), Ydensity (16-17).
-// units = 2 means "dots per inch"; 300 = 0x012C = [1, 44].
-function applyJfifDpi(bytes) {
-  const isJfif = bytes[2] === 0xff && bytes[3] === 0xe0 && bytes[6] === 74 &&
-    bytes[7] === 70 && bytes[8] === 73 && bytes[9] === 70 && bytes[10] === 0;
-  if (isJfif) {
-    const out = bytes.slice();
-    out.set([2, 1, 44, 1, 44], 13);
-    return out;
-  }
-  const jfif = new Uint8Array([255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 2, 1, 44, 1, 44, 0, 0]);
-  const out = new Uint8Array(bytes.length + jfif.length);
-  out.set(bytes.subarray(0, 2), 0);
-  out.set(jfif, 2);
-  out.set(bytes.subarray(2), 2 + jfif.length);
-  return out;
 }
 
 if (typeof document !== 'undefined') {
@@ -60,8 +10,10 @@ if (typeof document !== 'undefined') {
   const cdn = 'https://cdn.jsdelivr.net/npm/';
   const pdfBase = cdn + 'pdfjs-dist@5.4.624/';
   const tasksVisionBase = cdn + '@mediapipe/tasks-vision@1.2.3/';
-  const selfieModel =
-    'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+  // Model files are pinned to a version (not `latest`) so they cannot change underneath us.
+  const modelBase = 'https://storage.googleapis.com/mediapipe-models/';
+  const selfieModel = modelBase + 'image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite';
+  const faceModel = modelBase + 'face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
   const maxFileBytes = 25 * 1024 * 1024;
 
   function status(element, message, error = false) {
@@ -182,89 +134,286 @@ if (typeof document !== 'undefined') {
       ? `Word document ready. Pages without selectable text or images were left blank (${skipped}).`
       : 'Your Word document is ready. Review the layout before printing.');
   }
+  // ---------------------------------------------------------------------------
+  // White-background ID photo
 
-  // Loads the current MediaPipe Tasks selfie-segmentation model (ImageSegmenter
-  // + the selfie_segmenter model), falling back to the CPU delegate when WebGL
-  // is unavailable. Cached between calls.
-  let segmenterPromise;
-  function loadSegmentation() {
-    segmenterPromise ??= (async () => {
+  // MediaPipe Tasks: one WASM fileset shared by the selfie segmenter and the
+  // face detector. Each task tries the GPU delegate first, then falls back to
+  // the CPU delegate when WebGL is unavailable. Everything is cached.
+  let visionPromise;
+  function loadVision() {
+    visionPromise ??= (async () => {
       const vision = await import(tasksVisionBase + '+esm');
       const fileset = await vision.FilesetResolver.forVisionTasks(tasksVisionBase + 'wasm');
-      const options = {
-        baseOptions: { modelAssetPath: selfieModel, delegate: 'GPU' },
-        runningMode: 'IMAGE',
-        outputConfidenceMasks: true,
-      };
-      try {
-        return await vision.ImageSegmenter.createFromOptions(fileset, options);
-      } catch (error) {
-        if (options.baseOptions.delegate === 'CPU') throw error;
-        options.baseOptions.delegate = 'CPU';
-        return await vision.ImageSegmenter.createFromOptions(fileset, options);
-      }
+      return { vision, fileset };
     })().catch(error => {
+      visionPromise = undefined;
+      throw error;
+    });
+    return visionPromise;
+  }
+
+  async function createVisionTask(taskName, options) {
+    const { vision, fileset } = await loadVision();
+    const withDelegate = delegate => ({ ...options, baseOptions: { ...options.baseOptions, delegate } });
+    try {
+      return await vision[taskName].createFromOptions(fileset, withDelegate('GPU'));
+    } catch (error) {
+      console.warn(`[photo] ${taskName}: GPU delegate unavailable, using CPU.`, error);
+      return vision[taskName].createFromOptions(fileset, withDelegate('CPU'));
+    }
+  }
+
+  let segmenterPromise;
+  function loadSegmentation() {
+    segmenterPromise ??= createVisionTask('ImageSegmenter', {
+      baseOptions: { modelAssetPath: selfieModel },
+      runningMode: 'IMAGE',
+      outputConfidenceMasks: true,
+    }).catch(error => {
       segmenterPromise = undefined;
+      console.error('[photo] Could not load the background model.', error);
       throw new Error('Could not load the photo tool. Check your internet connection and try again.');
     });
     return segmenterPromise;
   }
 
-  // Scale the model mask to the source image before compositing onto white.
+  // Face detection only improves the result (auto-centering and warnings), so
+  // failing to load it is not fatal: resolve to null and carry on without it.
+  let detectorPromise;
+  function loadFaceDetector() {
+    detectorPromise ??= createVisionTask('FaceDetector', {
+      baseOptions: { modelAssetPath: faceModel },
+      runningMode: 'IMAGE',
+      minDetectionConfidence: 0.5,
+    }).catch(error => {
+      detectorPromise = undefined;
+      console.warn('[photo] Face detection unavailable.', error);
+      return null;
+    });
+    return detectorPromise;
+  }
+
+  // Upscale the model's low-resolution person mask to the photo size first and
+  // then sharpen it, so edges are smooth without being blurry and the old
+  // background does not show through faintly. Returns the person coverage.
   function compositeOverWhite(source, target, mask) {
-    const maskCanvas = document.createElement('canvas');
-    maskCanvas.width = mask.width;
-    maskCanvas.height = mask.height;
-    const maskContext = maskCanvas.getContext('2d');
-    const alphaImage = maskContext.createImageData(mask.width, mask.height);
     const probabilities = mask.getAsFloat32Array();
-    for (let i = 3, p = 0; i < alphaImage.data.length; i += 4, p++) {
-      alphaImage.data[i] = Math.round(probabilities[p] * 255);
+    const lowRes = document.createElement('canvas');
+    lowRes.width = mask.width;
+    lowRes.height = mask.height;
+    const lowResContext = lowRes.getContext('2d');
+    const lowResImage = lowResContext.createImageData(mask.width, mask.height);
+    for (let i = 3, p = 0; i < lowResImage.data.length; i += 4, p++) {
+      lowResImage.data[i] = Math.round(probabilities[p] * 255);
     }
-    maskContext.putImageData(alphaImage, 0, 0);
+    lowResContext.putImageData(lowResImage, 0, 0);
+
+    const alpha = document.createElement('canvas');
+    alpha.width = target.width;
+    alpha.height = target.height;
+    const alphaContext = alpha.getContext('2d', { willReadFrequently: true });
+    alphaContext.imageSmoothingEnabled = true;
+    alphaContext.imageSmoothingQuality = 'high';
+    alphaContext.drawImage(lowRes, 0, 0, alpha.width, alpha.height);
+    const pixels = alphaContext.getImageData(0, 0, alpha.width, alpha.height);
+    idPhoto.refineAlphaChannel(pixels.data);
+    alphaContext.putImageData(pixels, 0, 0);
 
     const context = target.getContext('2d');
     context.drawImage(source, 0, 0);
     context.globalCompositeOperation = 'destination-in';
-    context.drawImage(maskCanvas, 0, 0, target.width, target.height);
+    context.drawImage(alpha, 0, 0);
     context.globalCompositeOperation = 'destination-over';
     context.fillStyle = '#fff';
     context.fillRect(0, 0, target.width, target.height);
+    context.globalCompositeOperation = 'source-over';
+    lowRes.width = lowRes.height = alpha.width = alpha.height = 0;
+    return idPhoto.maskCoverage(probabilities);
   }
 
+  const photoStatus = byId('photo-status');
+  const checks = byId('photo-checks');
   const editor = byId('photo-editor');
   const preview = byId('photo-preview');
   const size = byId('photo-size');
   const zoom = byId('photo-zoom');
   const horizontal = byId('photo-x');
   const vertical = byId('photo-y');
+  const guide = byId('photo-guide');
+  const recenter = byId('photo-recenter');
+  const quality = byId('photo-quality');
   const savePhoto = byId('photo-download');
+  const sheetSelect = byId('photo-package');
+  const sheetNote = byId('photo-sheet-note');
+  const saveSheet = byId('photo-sheet-download');
+
+  // 3000 px keeps a 3 × 3 inch print above 300 dpi with room to zoom, while
+  // bounding memory on phones. Below `softDpi` we warn that prints look soft.
+  const maxWorkingSide = 3000;
+  const softDpi = 200;
+  const minPersonCoverage = 0.02;
   let portrait;
   let photoName;
-  const selectedSize = () => idPhotoSizes[Number(size.value)] || idPhotoSizes[1];
+  let face = null;
+  let faceWarnings = [];
+  let lastZoom = 1;
+  const selectedSize = () => idPhoto.sizes[Number(size.value)] || idPhoto.sizes[1];
+  const selectedPackage = () => idPhoto.packages.find(entry => entry.id === sheetSelect.value);
 
-  function drawCrop() {
-    if (!portrait) return;
-    const photoSize = selectedSize();
-    const { left, top, boxW, boxH, outW, outH } = computeCrop({
+  function cropParams(photoSize = selectedSize()) {
+    return {
       sourceWidth: portrait.width,
       sourceHeight: portrait.height,
       width: photoSize.width,
       height: photoSize.height,
-      dpi: 300,
+      dpi: idPhoto.dpi,
       zoom: Number(zoom.value),
       x: Number(horizontal.value),
       y: Number(vertical.value),
-    });
-    preview.width = outW;
-    preview.height = outH;
-    const context = preview.getContext('2d');
+    };
+  }
+
+  function setCrop({ zoom: nextZoom = Number(zoom.value), x, y }) {
+    zoom.value = String(nextZoom);
+    horizontal.value = String(x);
+    vertical.value = String(y);
+    lastZoom = nextZoom;
+  }
+
+  function renderPhoto(photoSize, target = document.createElement('canvas')) {
+    const crop = idPhoto.computeCrop(cropParams(photoSize));
+    target.width = crop.outW;
+    target.height = crop.outH;
+    const context = target.getContext('2d');
+    context.imageSmoothingEnabled = true;
     context.imageSmoothingQuality = 'high';
     context.fillStyle = '#fff';
-    context.fillRect(0, 0, outW, outH);
-    context.drawImage(portrait, left, top, boxW, boxH, 0, 0, outW, outH);
-    preview.setAttribute('aria-label',
-      `Preview of your ${photoSize.name} ID photo on a white background`);
+    context.fillRect(0, 0, crop.outW, crop.outH);
+    context.drawImage(portrait, crop.left, crop.top, crop.boxW, crop.boxH, 0, 0, crop.outW, crop.outH);
+    return { canvas: target, crop };
+  }
+
+  // Preview-only overlay (never exported): the target head oval, eye line and
+  // centre line, plus ticks for the smallest and largest allowed chin position.
+  function drawGuide(context, photoSize, width, height) {
+    const { head: [min, max], crown } = photoSize.guide;
+    const top = crown * height;
+    const headHeight = (min + max) / 2 * height;
+    const centerX = width / 2;
+    const radiusY = headHeight / 2;
+    const radiusX = headHeight * 0.37;
+    const line = Math.max(2, width / 150);
+    context.save();
+    context.lineWidth = line;
+    context.strokeStyle = 'rgba(0, 119, 135, 0.9)';
+    context.setLineDash([line * 3, line * 2]);
+    context.beginPath();
+    context.ellipse(centerX, top + radiusY, radiusX, radiusY, 0, 0, Math.PI * 2);
+    context.stroke();
+    context.beginPath();
+    context.moveTo(centerX - radiusX * 1.5, top + radiusY);
+    context.lineTo(centerX + radiusX * 1.5, top + radiusY);
+    context.stroke();
+    context.strokeStyle = 'rgba(0, 119, 135, 0.45)';
+    context.beginPath();
+    context.moveTo(centerX, 0);
+    context.lineTo(centerX, height);
+    context.stroke();
+    context.setLineDash([]);
+    context.strokeStyle = 'rgba(233, 67, 150, 0.9)';
+    for (const fraction of [min, max]) {
+      const y = top + fraction * height;
+      context.beginPath();
+      context.moveTo(centerX - radiusX * 0.5, y);
+      context.lineTo(centerX + radiusX * 0.5, y);
+      context.stroke();
+    }
+    context.restore();
+  }
+
+  function showChecks(messages) {
+    checks.replaceChildren(...messages.map(message => {
+      const item = document.createElement('li');
+      item.textContent = message;
+      return item;
+    }));
+    checks.hidden = !messages.length;
+  }
+
+  function updateQuality(cropDpi) {
+    const low = cropDpi < softDpi;
+    quality.textContent = low
+      ? `Low resolution for this size (about ${Math.round(cropDpi)} dpi). Prints may look soft — zoom out, choose a smaller size, or use a sharper photo.`
+      : 'Resolution is good for printing at this size.';
+    quality.toggleAttribute('data-warning', low);
+  }
+
+  function updateSheetNote() {
+    const entry = selectedPackage();
+    const layout = entry && idPhoto.layoutSheet(entry);
+    saveSheet.disabled = !layout;
+    if (!layout) {
+      sheetNote.textContent = '';
+      return;
+    }
+    const { paper } = layout;
+    let note = `Prints on ${paper.name} photo paper (${paper.width} × ${paper.height} in) with cut lines.`;
+    if (portrait) {
+      const lowest = Math.min(...entry.items.map(([slug]) => {
+        const photoSize = idPhoto.sizeBySlug(slug);
+        return idPhoto.cropDpi(idPhoto.computeCrop(cropParams(photoSize)), photoSize);
+      }));
+      if (lowest < softDpi) note += ' Some photos on this sheet may print soft at this resolution.';
+    }
+    sheetNote.textContent = note;
+  }
+
+  function updatePackages() {
+    const previous = sheetSelect.value;
+    const options = idPhoto.packagesFor(selectedSize());
+    sheetSelect.innerHTML = options
+      .map(entry => `<option value="${entry.id}">${entry.name} — ${entry.detail}</option>`).join('');
+    if (options.some(entry => entry.id === previous)) sheetSelect.value = previous;
+    updateSheetNote();
+  }
+
+  function drawCrop() {
+    if (!portrait) return;
+    const photoSize = selectedSize();
+    const { crop } = renderPhoto(photoSize, preview);
+    if (guide.checked) drawGuide(preview.getContext('2d'), photoSize, crop.outW, crop.outH);
+    preview.setAttribute('aria-label', `Preview of your ${photoSize.name} ID photo on a white background`);
+    updateQuality(idPhoto.cropDpi(crop, photoSize));
+    updateSheetNote();
+  }
+
+  // Put the detected face inside the guide for the selected size.
+  function fitToFace() {
+    if (!portrait || !face) return null;
+    const fit = idPhoto.fitCropToFace({
+      sourceWidth: portrait.width, sourceHeight: portrait.height, size: selectedSize(), face,
+    });
+    setCrop(fit);
+    return fit;
+  }
+
+  function refreshChecks(fit) {
+    showChecks([...faceWarnings, ...(fit ? idPhoto.fitWarnings(fit, selectedSize()) : [])]);
+  }
+
+  // Phone photos store their rotation in EXIF; ask the browser to apply it.
+  async function openImage(file) {
+    try {
+      return await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch {
+      try {
+        return await createImageBitmap(file);
+      } catch (error) {
+        console.error('[photo] Could not decode the image.', error);
+        throw new Error('This photo could not be opened. Try saving it again as a JPG or PNG.');
+      }
+    }
   }
 
   async function preparePhoto(file, feedback) {
@@ -273,75 +422,198 @@ if (typeof document !== 'undefined') {
     }
     editor.hidden = true;
     portrait = undefined;
+    face = null;
+    faceWarnings = [];
+    showChecks([]);
     status(feedback, 'Loading the photo tool…');
-    const image = await createImageBitmap(file).catch(() => {
-      throw new Error('This photo could not be opened. Try saving it again as a JPG or PNG.');
-    });
+    const image = await openImage(file);
     const source = document.createElement('canvas');
-    const scale = Math.min(1, 1800 / Math.max(image.width, image.height));
+    const scale = Math.min(1, maxWorkingSide / Math.max(image.width, image.height));
     source.width = Math.max(1, Math.round(image.width * scale));
     source.height = Math.max(1, Math.round(image.height * scale));
     try {
-      source.getContext('2d').drawImage(image, 0, 0, source.width, source.height);
+      const context = source.getContext('2d');
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(image, 0, 0, source.width, source.height);
     } finally {
       image.close();
     }
-    const segmenter = await loadSegmentation();
-    status(feedback, 'Replacing the background with white…');
+    const [segmenter, detector] = await Promise.all([loadSegmentation(), loadFaceDetector()]);
+    status(feedback, 'Finding the face and replacing the background…');
+    let detections = null;
+    if (detector) {
+      try {
+        detections = detector.detect(source).detections ?? [];
+      } catch (error) {
+        console.warn('[photo] Face detection failed.', error);
+      }
+    }
     const result = document.createElement('canvas');
     result.width = source.width;
     result.height = source.height;
     let segmentation;
+    let coverage;
     try {
       segmentation = segmenter.segment(source);
       const mask = segmentation.confidenceMasks?.[0];
       if (!mask) throw new Error('Missing segmentation result');
-      compositeOverWhite(source, result, mask);
-    } catch {
+      coverage = compositeOverWhite(source, result, mask);
+    } catch (error) {
+      console.error('[photo] Background replacement failed.', error);
       throw new Error('Could not replace the background. Try another photo or use a browser with WebGL enabled.');
     } finally {
       segmentation?.close();
+      source.width = source.height = 0;
     }
+    if (coverage < minPersonCoverage) {
+      result.width = result.height = 0;
+      throw new Error('We couldn’t find a person in this photo. Use a front-facing portrait of one person against a plain background.');
+    }
+
     portrait = result;
     photoName = stem(file);
-    zoom.value = '1';
-    horizontal.value = vertical.value = '50';
+    ({ face, warnings: faceWarnings } = idPhoto.reviewFaces(detections, result.width, result.height));
+    recenter.hidden = !face;
+    const fit = fitToFace();
+    if (!fit) setCrop({ zoom: 1, x: 50, y: 50 });
+    refreshChecks(fit);
+    updatePackages();
     drawCrop();
     editor.hidden = false;
-    status(feedback, 'Background replaced. Adjust the crop before downloading.');
+    status(feedback, face
+      ? 'Background replaced and face centered. Check the crop before downloading.'
+      : 'Background replaced. Adjust the crop before downloading.');
   }
 
-  async function jpegAt300Dpi(blob) {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    return new Blob([applyJfifDpi(bytes)], { type: 'image/jpeg' });
+  async function downloadJpeg(canvas, filename) {
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.95));
+    if (!blob) throw new Error('Missing JPEG');
+    const bytes = idPhoto.applyJfifDpi(new Uint8Array(await blob.arrayBuffer()));
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+
+  // A print-ready sheet for a Rush ID package, at 300 dpi with thin cut lines.
+  function renderSheet(entry) {
+    const layout = idPhoto.layoutSheet(entry);
+    const toPixels = inches => Math.round(inches * idPhoto.dpi);
+    const sheet = document.createElement('canvas');
+    sheet.width = toPixels(layout.width);
+    sheet.height = toPixels(layout.height);
+    const context = sheet.getContext('2d');
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, sheet.width, sheet.height);
+    context.strokeStyle = '#b8c4ca';
+    context.lineWidth = 1;
+    const rendered = new Map();
+    for (const placement of layout.placements) {
+      if (!rendered.has(placement.slug)) {
+        rendered.set(placement.slug, renderPhoto(idPhoto.sizeBySlug(placement.slug)).canvas);
+      }
+      const x = toPixels(placement.x);
+      const y = toPixels(placement.y);
+      const width = toPixels(placement.width);
+      const height = toPixels(placement.height);
+      context.drawImage(rendered.get(placement.slug), x, y, width, height);
+      context.strokeRect(x - 0.5, y - 0.5, width + 1, height + 1);
+    }
+    for (const canvas of rendered.values()) canvas.width = canvas.height = 0;
+    return { sheet, layout };
+  }
+
+  async function exportWith(button, work) {
+    button.disabled = true;
+    try {
+      await work();
+    } catch (error) {
+      console.error('[photo] Export failed.', error);
+      status(photoStatus, 'Could not export the photo. Try again.', true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  // Drag to move the photo under the crop; pinch with two fingers to zoom.
+  const pointers = new Map();
+  let gesture = null;
+  function startGesture() {
+    const points = [...pointers.values()];
+    gesture = points.length && portrait ? {
+      params: cropParams(),
+      points,
+      distance: points.length > 1 ? Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y) : 0,
+    } : null;
+  }
+  preview.addEventListener('pointerdown', event => {
+    if (!portrait || pointers.size >= 2) return;
+    event.preventDefault();
+    preview.setPointerCapture?.(event.pointerId);
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    startGesture();
+  });
+  preview.addEventListener('pointermove', event => {
+    if (!gesture || !pointers.has(event.pointerId)) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const points = [...pointers.values()];
+    if (points.length === 1) {
+      const [start] = gesture.points;
+      setCrop(idPhoto.dragCrop(gesture.params, points[0].x - start.x, points[0].y - start.y, preview.clientWidth));
+    } else if (gesture.distance > 0) {
+      const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+      setCrop(idPhoto.zoomCrop(gesture.params, gesture.params.zoom * distance / gesture.distance));
+    }
+    drawCrop();
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    preview.addEventListener(type, event => {
+      if (pointers.delete(event.pointerId)) startGesture();
+    });
   }
 
   // Populate the size dropdown from a single source of truth.
-  size.innerHTML = idPhotoSizes.map((photoSize, index) =>
+  size.innerHTML = idPhoto.sizes.map((photoSize, index) =>
     `<option value="${index}">${photoSize.name}</option>`).join('');
   size.value = '1'; // default to 2 × 2
+  updatePackages();
 
-  for (const control of [size, zoom, horizontal, vertical]) {
-    control.addEventListener('input', drawCrop);
-  }
-  savePhoto.addEventListener('click', async () => {
-    const filename = `${photoName}-${selectedSize().slug}.jpg`;
-    savePhoto.disabled = true;
-    try {
-      const blob = await new Promise(resolve => preview.toBlob(resolve, 'image/jpeg', .95));
-      if (!blob) throw new Error('Missing JPEG');
-      const url = URL.createObjectURL(await jpegAt300Dpi(blob));
-      const download = document.createElement('a');
-      download.href = url;
-      download.download = filename;
-      download.click();
-      setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    } catch {
-      status(byId('photo-status'), 'Could not export the photo. Try again.', true);
-    } finally {
-      savePhoto.disabled = false;
-    }
+  // Zoom keeps the centre of the crop in place instead of drifting.
+  zoom.addEventListener('input', () => {
+    if (!portrait) return;
+    setCrop(idPhoto.zoomCrop({ ...cropParams(), zoom: lastZoom }, Number(zoom.value)));
+    drawCrop();
   });
+  for (const control of [horizontal, vertical]) control.addEventListener('input', drawCrop);
+  guide.addEventListener('change', drawCrop);
+  size.addEventListener('change', () => {
+    if (portrait) refreshChecks(fitToFace());
+    updatePackages();
+    drawCrop();
+  });
+  sheetSelect.addEventListener('change', updateSheetNote);
+  recenter.addEventListener('click', () => {
+    refreshChecks(fitToFace());
+    drawCrop();
+  });
+  savePhoto.addEventListener('click', () => exportWith(savePhoto, () => {
+    const photoSize = selectedSize();
+    return downloadJpeg(renderPhoto(photoSize).canvas, `${photoName}-${photoSize.slug}.jpg`);
+  }));
+  saveSheet.addEventListener('click', () => exportWith(saveSheet, async () => {
+    const entry = selectedPackage();
+    if (!entry) return;
+    const { sheet, layout } = renderSheet(entry);
+    try {
+      await downloadJpeg(sheet, `${photoName}-${entry.id}-${layout.paper.name.toLowerCase()}.jpg`);
+    } finally {
+      sheet.width = sheet.height = 0;
+    }
+  }));
 
   setupDropzone('pdf', convertPdf);
   setupDropzone('photo', preparePhoto);
