@@ -52,10 +52,8 @@ h1 em { font-style: normal; color: #8ce3f1; }
 .hero-tool-link { display: inline-block; margin-top: 18px; color: #c6f2f8; font-weight: 650; text-underline-offset: 4px; }
 .hero-band :focus-visible { outline-color: #f8d440; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 25px; }
-.hero-art { background: var(--slate); padding: 10px 10px 0; overflow: hidden; border-radius: 18px; box-shadow: 0 16px 38px #153d4e26; }
-.hero-art img { display: block; width: 100%; height: auto; aspect-ratio: 450 / 347; border-radius: 11px 11px 3px 3px; }
-.art-strip { display: flex; gap: 4px; justify-content: center; padding: 10px; }
-.art-strip i { width: 27px; height: 4px; border-radius: 3px; }
+.hero-art { justify-self: center; width: min(100%, 470px); }
+.hero-art img { display: block; width: 100%; height: auto; aspect-ratio: 1; filter: drop-shadow(0 18px 30px #0000004d); }
 .order-section { padding-block: clamp(34px, 5vw, 62px); }
 .order-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, .85fr); align-items: start; gap: clamp(20px, 5vw, 64px); }
 .order-grid .section-intro { margin: 0; }
